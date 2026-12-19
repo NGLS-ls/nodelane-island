@@ -440,6 +440,7 @@ impl App {
         }
         if check_bars {
             self.raise_above_top_bars(bars);
+            self.raise_above_taskbars();
         }
     }
 
@@ -478,6 +479,23 @@ impl App {
             self.raise_if_below(
                 |w| bars.iter().any(|&(bar, _)| w.below(bar)),
                 || !top_bar::is_interacting(bars),
+            );
+        }
+    }
+
+    fn raise_above_taskbars(&self) {
+        // 单元测试未挂载前台监听时隔离宿主桌面真实任务栏；仅停靠在任务栏槽位内时提层。
+        if self.desktop.is_none()
+            || self.foreground.is_none()
+            || self.stage.taskbar_slot().is_none()
+        {
+            return;
+        }
+        let bars = taskbar::windows();
+        if !bars.is_empty() {
+            self.raise_if_below(
+                |w| bars.iter().any(|&bar| w.below(bar)),
+                || !taskbar::is_interacting(&bars),
             );
         }
     }
@@ -567,6 +585,7 @@ impl App {
             self.sample_foreground_with(now, None, Some(&bars));
         }
         self.raise_above_top_bars(Some(&bars));
+        self.raise_above_taskbars();
         self.restore_positions(reason)
     }
 
@@ -687,6 +706,12 @@ impl App {
                 {
                     self.gaps = gaps;
                     self.sync_taskbars(now);
+                    if self.windows_visible
+                        && !self.stage.concealed()
+                        && self.stage.taskbar_slot().is_some()
+                    {
+                        self.raise_above_taskbars();
+                    }
                 }
                 if msg.message == ENVIRONMENT
                     && let Err(error) = self.environment(&msg, now)
@@ -757,6 +782,7 @@ impl App {
         self.stage.expire(now);
         if was_concealed && !self.stage.concealed() && self.windows_visible {
             self.raise_above_top_bars(None);
+            self.raise_above_taskbars();
         }
         if let Some(t) = self.transient.as_mut() {
             t.window.stage.expire(now);
@@ -1432,6 +1458,7 @@ impl App {
         self.windows_visible = visible;
         if visible {
             self.raise_above_top_bars(None);
+            self.raise_above_taskbars();
         }
         Ok(())
     }

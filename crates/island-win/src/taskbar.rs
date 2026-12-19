@@ -22,6 +22,39 @@ use windows::{
 
 pub(super) const CHANGED: u32 = WM_APP + 21;
 
+/// 枚举当前可见的系统任务栏顶层窗口句柄（仅只读查询，不发同步消息）。
+pub(super) fn windows() -> Vec<HWND> {
+    let mut bars = Vec::new();
+    // SAFETY: FindWindowExW / IsWindowVisible 仅只读查询 USER32 窗口表。
+    unsafe {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut last = None;
+            while let Ok(hwnd) = FindWindowExW(None, last, class, None) {
+                last = Some(hwnd);
+                if IsWindowVisible(hwnd).as_bool() {
+                    bars.push(hwnd);
+                }
+            }
+        }
+    }
+    bars
+}
+
+/// 点击任务栏或打开置顶系统浮窗（开始菜单、搜索、快速设置、托盘溢出等）时暂不抢回置顶。
+/// 不按 explorer.exe PID 判定，避免误伤普通文件资源管理器窗口。
+pub(super) fn is_interacting(bars: &[HWND]) -> bool {
+    let fg = crate::keyboard::foreground_window();
+    if fg.is_invalid() {
+        return false;
+    }
+    if bars.contains(&fg) {
+        return true;
+    }
+    // SAFETY: GetWindowLongPtrW 仅只读查询 USER32 扩展样式位。
+    let ex = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
+    (ex & WS_EX_TOPMOST.0) != 0
+}
+
 /// 可选扩展只读这个不可见窗口的矩形。窗口随进程销毁，异常退出也会释放占位。
 #[derive(Default)]
 pub(super) struct Reservation(Option<(RECT, Window)>);
@@ -415,4 +448,97 @@ fn reservation_matches_physical_side_and_dies_on_undock() -> Result<()> {
     // SAFETY: IsWindow 只检查已释放的句柄值。
     assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
     Ok(())
+}
+
+#[test]
+fn taskbar_interaction_yields_for_taskbar_and_topmost_popups_only() -> Result<()> {
+    use windows::{
+        Win32::System::{
+            StationsAndDesktops::{CreateDesktopW, GetThreadDesktop, HDESK, SetThreadDesktop},
+            Threading::GetCurrentThreadId,
+        },
+        core::{HSTRING, Owned},
+    };
+
+    struct DesktopScope {
+        original: HDESK,
+        _created: Owned<HDESK>,
+    }
+
+    impl DesktopScope {
+        fn enter(tag: &str) -> Result<Self> {
+            // SAFETY: 新建隔离桌面不切换到物理显示器；Drop 在窗口销毁后切回原桌面再关闭句柄。
+            unsafe {
+                let id = GetCurrentThreadId();
+                let original = GetThreadDesktop(id)?;
+                let name = HSTRING::from(format!("Island-{tag}-{}-{id}", std::process::id()));
+                let created = Owned::new(CreateDesktopW(
+                    &name,
+                    windows::core::PCWSTR::null(),
+                    None,
+                    Default::default(),
+                    GENERIC_ALL.0,
+                    None,
+                )?);
+                SetThreadDesktop(*created)?;
+                Ok(Self {
+                    original,
+                    _created: created,
+                })
+            }
+        }
+    }
+
+    impl Drop for DesktopScope {
+        fn drop(&mut self) {
+            // SAFETY: 所有窗口已按逆序销毁，切回原桌面后 Owned<HDESK> 即可立即关闭。
+            unsafe {
+                let _ = SetThreadDesktop(self.original);
+            }
+        }
+    }
+
+    std::thread::spawn(|| -> Result<()> {
+        let _desktop = DesktopScope::enter("taskbar")?;
+        let _apartment = crate::native::init_desktop()?;
+        let island = Window::new(w!("Island test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let bar = Window::new(w!("Bar test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let popup = Window::new(w!("Popup test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let normal = Window::new(w!("Normal test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        island.show()?;
+        bar.show()?;
+        popup.show()?;
+        normal.show()?;
+        // SAFETY: 将 normal 降为非置顶以模拟普通文件资源管理器窗口。
+        unsafe {
+            SetWindowPos(
+                normal.0,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )?;
+        }
+        assert!(island.below(bar.0));
+        island.raise(SWP_NOREDRAW | SWP_NOSENDCHANGING)?;
+        assert!(!island.below(bar.0));
+
+        let bars = [bar.0];
+        let cases = [
+            (None, false),
+            (Some(normal.0), false),
+            (Some(bar.0), true),
+            (Some(popup.0), true),
+        ];
+        for (fg, expected) in cases {
+            crate::keyboard::tests::FOREGROUND.set(fg);
+            assert_eq!(is_interacting(&bars), expected, "fg={fg:?}");
+        }
+        crate::keyboard::tests::FOREGROUND.set(None);
+        Ok(())
+    })
+    .join()
+    .unwrap()
 }

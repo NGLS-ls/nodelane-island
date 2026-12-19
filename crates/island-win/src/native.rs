@@ -27,6 +27,7 @@ pub(crate) const CHECK_DEVICE: u32 = WM_APP + 5;
 pub(crate) const FOCUS_LOST: u32 = WM_APP + 19;
 pub(crate) const EDITOR_CHANGED: u32 = WM_APP + 22;
 const CLASS: PCWSTR = w!("Island.Blob");
+const NON_RUDE_HWND: PCWSTR = w!("NonRudeHWND");
 const BASE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 
@@ -215,6 +216,15 @@ impl Window {
             )?
         };
         let window = Self(hwnd);
+        // 声明覆盖整屏的置顶叠加窗不属于全屏应用，防止从全屏切回非全屏后 Windows 将任务栏压回非置顶层。
+        // SAFETY: 窗口尚未显示且归本线程所有；Window::drop 会在销毁前移除该属性。
+        unsafe {
+            SetPropW(
+                hwnd,
+                NON_RUDE_HWND,
+                Some(HANDLE(std::ptr::without_provenance_mut(1))),
+            )?;
+        }
         // 仅顶层窗口禁用输入法，编辑子窗口保留自己的系统输入上下文。
         // SAFETY: 新建的窗口属于当前线程，不接管系统默认 HIMC 的所有权。
         unsafe { ImmAssociateContext(hwnd, Default::default()) };
@@ -290,8 +300,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // SAFETY: 窗口只在创建线程销毁，编辑子窗口先于父窗口释放。
+        // SAFETY: 窗口只在创建线程销毁，编辑子窗口先于父窗口释放；按 Win32 约定先清理窗口属性。
         unsafe {
+            let _ = RemovePropW(self.0, NON_RUDE_HWND);
             let _ = DestroyWindow(self.0);
         }
     }
@@ -436,4 +447,32 @@ pub fn reduced_motion() -> Result<bool> {
         )?
     };
     Ok(!animations.as_bool())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_sets_non_rude_property_before_show() -> Result<()> {
+        let _desktop = init_desktop()?;
+        let window = Window::new(
+            w!("Island non-rude test"),
+            WINDOW_EX_STYLE(0),
+            RECT::default(),
+        )?;
+        let hwnd = window.0;
+        // SAFETY: 在创建线程上查询本测试持有的隐藏窗口属性与可见性。
+        unsafe {
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert_eq!(
+                GetPropW(hwnd, NON_RUDE_HWND),
+                HANDLE(std::ptr::without_provenance_mut(1))
+            );
+        }
+        drop(window);
+        // SAFETY: IsWindow 只检查已销毁的句柄值。
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        Ok(())
+    }
 }
