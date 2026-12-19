@@ -19,7 +19,7 @@ end)
 
 ## 悬停回调
 
-开发版的 `ui.canvas` 可在 `opts` 中设置 `on_hover = function(x, y) ... end`，供图表读数和准星跟随指针。省略时不监听。
+声明 `@min_host 0.4.9` 后，`ui.canvas` 可在 `opts` 中设置 `on_hover = function(x, y) ... end`，供图表读数和准星跟随指针。省略时不监听。
 
 ```lua
 local ui, act = island.ui

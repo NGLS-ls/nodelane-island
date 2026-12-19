@@ -28,7 +28,7 @@ pub(super) struct Config {
     pub avoid_close_buttons: Option<bool>,
     #[serde(default)]
     pub expand_on_hover: bool,
-    #[serde(default, with = "MonitorSelection")]
+    #[serde(default, deserialize_with = "monitor_policy")]
     pub monitor_policy: MonitorPolicy,
     #[serde(default, deserialize_with = "dock_position")]
     pub dock_position: DockPosition,
@@ -76,12 +76,28 @@ fn allowlist<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Arc<[String]>
     Ok(names.into())
 }
 
-#[derive(Deserialize)]
-#[serde(remote = "MonitorPolicy", rename_all = "lowercase")]
-enum MonitorSelection {
-    Primary,
-    Cursor,
-    Foreground,
+pub fn monitor_policy_to_toml(policy: MonitorPolicy) -> Value {
+    match policy {
+        MonitorPolicy::Primary => "primary".into(),
+        MonitorPolicy::Cursor => "cursor".into(),
+        MonitorPolicy::Foreground => "foreground".into(),
+        MonitorPolicy::Monitor(id) => format!("monitor:{id:08x}").into(),
+    }
+}
+
+fn monitor_policy<'de, D: serde::Deserializer<'de>>(input: D) -> Result<MonitorPolicy, D::Error> {
+    let value = String::deserialize(input)?;
+    match value.as_str() {
+        "primary" => Ok(MonitorPolicy::Primary),
+        "cursor" => Ok(MonitorPolicy::Cursor),
+        "foreground" => Ok(MonitorPolicy::Foreground),
+        _ => value
+            .strip_prefix("monitor:")
+            .filter(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(MonitorPolicy::Monitor)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid monitor_policy: {value}"))),
+    }
 }
 
 // 固定位置在读取与写回时共用拼写，自定义位置单独校验沿边万分比。

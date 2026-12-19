@@ -562,6 +562,8 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && p.overrides.get("live").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
+            && !s.environment.monitors.is_empty()
+            && s.environment.monitors[0].primary
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
@@ -603,6 +605,26 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
         assert_eq!(file["dock_position"].as_str(), Some(saved));
     }
+    let pinned_monitor = MonitorPolicy::Monitor(0x00ab_cdef);
+    window.dispatch(Command::Monitor(pinned_monitor))?;
+    until(&mut window, |s| {
+        s.environment.monitor_policy == pinned_monitor
+    });
+    window.runtime.writers.config.flush()?;
+    let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
+    assert_eq!(file["monitor_policy"].as_str(), Some("monitor:00abcdef"));
+    assert_eq!(
+        island_script::discover(&dir)?.monitor_policy,
+        pinned_monitor
+    );
+    window.dispatch(Command::Monitor(MonitorPolicy::Cursor))?;
+    until(&mut window, |s| {
+        s.environment.monitor_policy == MonitorPolicy::Cursor
+    });
+    window.runtime.writers.config.flush()?;
+    let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
+    assert!(!file.contains_key("monitor_policy"));
+
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;

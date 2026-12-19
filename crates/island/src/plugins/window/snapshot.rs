@@ -168,6 +168,11 @@ impl Window {
             }
         }
         let globals = snapshot.globals;
+        let display_generation = self.controls.ui.display_generation();
+        if self.display_generation != display_generation {
+            self.display_generation = display_generation;
+            environment.monitors = island_win::attached_monitors().into();
+        }
         environment.monitor_policy = globals.monitor_policy;
         environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;

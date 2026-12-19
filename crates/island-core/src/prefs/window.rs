@@ -186,9 +186,33 @@ pub struct Session {
     pub error: Option<Arc<str>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub id: u32,
+    pub name: String,
+    pub primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn label(&self, index: usize) -> String {
+        let suffix = if self.primary {
+            "（主显示器）"
+        } else {
+            ""
+        };
+        let name = self.name.trim();
+        if name.is_empty() {
+            format!("显示器 {index}{suffix}")
+        } else {
+            format!("{index} · {name}{suffix}")
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Environment {
     pub monitor_policy: MonitorPolicy,
+    pub monitors: Arc<[MonitorInfo]>,
     pub dock_position: DockPosition,
     pub scale: IslandScale,
     pub minimal_threshold: MinimalThreshold,
@@ -214,6 +238,7 @@ impl Default for Environment {
     fn default() -> Self {
         Self {
             monitor_policy: MonitorPolicy::default(),
+            monitors: Arc::default(),
             dock_position: DockPosition::default(),
             scale: IslandScale::default(),
             minimal_threshold: MinimalThreshold::default(),

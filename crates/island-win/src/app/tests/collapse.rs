@@ -1170,8 +1170,11 @@ fn set_cursor(s: &Sample<'_>, p: Point) {
 fn mouse_message(s: &Sample<'_>, kind: u32, p: Point) {
     set_cursor(s, p);
     let screen = s.display.screen(p);
-    let x = (screen.x - s.display.work.left) as u16;
-    let y = (screen.y - s.display.work.top) as u16;
+    let mut window = RECT::default();
+    // SAFETY: The private desktop owns this input window on its UI thread.
+    unsafe { GetWindowRect(s.input, &mut window).unwrap() };
+    let x = (screen.x - window.left) as u16;
+    let y = (screen.y - window.top) as u16;
     let pos = match kind {
         WM_MOUSEMOVE => LPARAM(((u32::from(y) << 16) | u32::from(x)) as isize),
         WM_MOUSELEAVE => LPARAM(0),

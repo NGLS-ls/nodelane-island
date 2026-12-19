@@ -1,5 +1,8 @@
 //! Dock 目标显示器的事件源。
-use crate::{Error, native::primary_monitor};
+use crate::{
+    Error,
+    native::{Desktop, primary_monitor},
+};
 use island_core::MonitorPolicy;
 use std::{
     cell::OnceCell,
@@ -253,6 +256,7 @@ impl Drop for RawMouse {
 enum Source {
     #[default]
     Primary,
+    Monitor(u32),
     Cursor(RawMouse),
     Foreground(ForegroundEvents),
 }
@@ -267,6 +271,7 @@ impl Tracker {
     pub fn policy(&self) -> MonitorPolicy {
         match self.source {
             Source::Primary => MonitorPolicy::Primary,
+            Source::Monitor(id) => MonitorPolicy::Monitor(id),
             Source::Cursor(_) => MonitorPolicy::Cursor,
             Source::Foreground(_) => MonitorPolicy::Foreground,
         }
@@ -276,6 +281,7 @@ impl Tracker {
         if self.policy() != policy {
             self.source = match policy {
                 MonitorPolicy::Primary => Source::Primary,
+                MonitorPolicy::Monitor(id) => Source::Monitor(id),
                 MonitorPolicy::Cursor => Source::Cursor(RawMouse::new(hwnd)?),
                 MonitorPolicy::Foreground => Source::Foreground(ForegroundEvents::new(hwnd)?),
             };
@@ -335,11 +341,15 @@ impl Selection {
         has_expanded_blob: impl FnOnce() -> bool,
         sample: impl FnOnce(MonitorPolicy) -> Option<HMONITOR>,
     ) -> Option<HMONITOR> {
-        let following = policy != MonitorPolicy::Primary;
+        let following = matches!(policy, MonitorPolicy::Cursor | MonitorPolicy::Foreground);
         if current.is_none() {
             // 拔屏先回主屏；即使光标和前台都没变，也要在解除固定后按策略重采样一次。
             self.pending = following;
-            return sample(MonitorPolicy::Primary);
+            return sample(if following {
+                MonitorPolicy::Primary
+            } else {
+                policy
+            });
         }
         if following && interacting {
             self.pending = true;
@@ -356,6 +366,7 @@ impl Selection {
 fn sample(policy: MonitorPolicy, cursor: impl FnOnce() -> Option<POINT>) -> Option<HMONITOR> {
     let monitor = match policy {
         MonitorPolicy::Primary => primary_monitor(),
+        MonitorPolicy::Monitor(id) => Desktop::monitor_for_id(id).unwrap_or_else(primary_monitor),
         MonitorPolicy::Cursor => {
             let p = cursor()?;
             // SAFETY: The sampled cursor is a physical screen point on this PMv2 thread.

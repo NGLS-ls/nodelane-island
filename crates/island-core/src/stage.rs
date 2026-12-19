@@ -75,6 +75,8 @@ pub enum MonitorPolicy {
     #[default]
     Cursor,
     Foreground,
+    /// 宿主按显示器接口路径或设备名计算的固定摘要。
+    Monitor(u32),
 }
 
 /// 缺省跟随所在显示器；手动百分比以 96 DPI 为基准，不与系统缩放相乘。

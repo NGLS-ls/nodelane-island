@@ -23,7 +23,7 @@
 
 - `island-core`：View 树、栈布局、`TextMeasurer`、Key 差分、内容过渡（numeric / blur / fade）、迁移身份匹配。
 - 显示模型（[ADR-0008](adr/0008-display-model-channels-attached-expansion.md)）：Activity / Alert 模型、Channel 用户策略、两层 Arbiter（锚点层 / 展开层、peek / banner / prominent 抢占与排队）；compact / 同舱 minimal / expanded（S/M/L/XL）全部 Presentation；锚点 + 定点附着展开体与液态迁移。
-- 无缝多单元融合与全桌面液桥（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）：单条连续纯黑胶囊无缝承载 `1..N` 个单元（宽裕上限 `work_w - 288`、纯黑留白零分割线、悬停同心浅底、超限同舱精简与悬停舒展）；左键撕出单 Activity、右键/`Alt`+左键整条平移 Detached Blob、桌面任意两个胶囊间靠近拉桥与无缝合体；按分组持久化有序 Placement（持久化线程）；覆盖显示器的渲染窗口、覆盖工作区的输入窗口与按簇交换链，实测回填 ADR-0010。
+- 无缝多单元融合与全桌面液桥（[ADR-0010](adr/0010-seamless-multi-segment-fusion.md)）：单条连续纯黑胶囊无缝承载 `1..N` 个单元（宽裕上限 `work_w - 288`、纯黑留白零分割线、悬停同心浅底、超限同舱精简与悬停舒展）；左键撕出单 Activity、右键/`Alt`+左键整条平移 Detached Blob、桌面任意两个胶囊间靠近拉桥与无缝合体；按分组持久化有序 Placement（持久化线程）；覆盖显示器的渲染窗口、逻辑坐标覆盖工作区的输入窗口与按簇交换链，实测回填 ADR-0010（现行输入窗矩形随交互区域收紧）。
 - DirectWrite 文本、图像、系统图标字形、进度与环。
 - 用 Rust 硬编码的假 Activity 与假 Alert（含各打扰等级与 Channel 策略组合）驱动全部状态（尚无插件）。
 
@@ -49,7 +49,7 @@
 ## Phase 4 — 打磨
 
 - 托盘菜单、开机自启、单实例（二次启动前置 `NodeLane Island 插件与偏好`）、事件驱动全屏隐藏、降低动态效果（三态策略：默认跟随系统 / 始终降低动态 / 始终完整动效，复用快响应临界阻尼弹簧）。
-- 延后交互与可访问性：多显示器策略（主屏 / 跟随光标 / 跟随前台窗口）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
+- 延后交互与可访问性：多显示器策略（跟随光标 / 跟随前台窗口 / 主屏 / 指定显示器）、自绘右键紧凑菜单、全局快捷键（默认 `Win+Alt+I`，支持可选改绑与冲突检测）与键盘焦点环导航。
 - [NodeLane Island 插件与偏好](design/preferences.md)：按需打开 [GPUI 窗口](adr/0013-gpui-preferences-window.md)，五页共用 WinUI 3 风格组件。支持停靠与渠道管理、真实预览和手动试发；商店详情保留列表上下文，已安装插件可离线配置、诊断和解除 Safe Mode 隔离。凭据、差分写回与撤销遵循[两层契约](adr/0011-plugin-preferences-two-tier-contract.md)。
 
 退出条件：[qa-checklist.md](qa-checklist.md) 全部通过；通过 `NodeLane Island 插件与偏好` 与直接编辑 `config.toml` 均能热生效且保持一致；关窗后 Island 空闲仍满足 0 帧与内存预算。

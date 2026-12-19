@@ -265,12 +265,12 @@ impl App {
                     .as_ref()
                     .zip(desktop)
                     .is_none_or(|(old, new)| !old.same_coordinates(new));
-        let (rect, work) = desktop.map_or((display.rect, display.work), |d| (d.rect, d.input));
+        let rect = desktop.map_or(display.rect, |d| d.rect);
         let local = desktop.is_none();
         if rebase && self.captured.is_some() {
             self.release_capture()?;
         }
-        let (old_rect, old_work) = self.window_bounds();
+        let (old_rect, _) = self.window_bounds();
         // 仅 Dock 换屏时不移动窗口或清空合成树，避免其他屏的停放内容闪烁。
         if (old_rect != rect || moved && local)
             && let Some(renderer) = &mut self.renderer
@@ -283,9 +283,6 @@ impl App {
         }
         if old_rect != rect {
             self.render_window.position(rect)?;
-        }
-        if old_work != work {
-            self.input_window.position(work)?;
         }
         if local
             && old.scale != display.scale
@@ -322,8 +319,6 @@ impl App {
         if layout_changed || rebase || old.rect != display.rect || old.work != display.work {
             self.region = InputRegion::default();
             self.redraw = true;
-        }
-        if moved || layout_changed {
             self.sample_foreground_with(now, None, bars.as_deref());
             self.update_region()?;
             self.sync_cursor(now)?;
@@ -546,12 +541,13 @@ impl App {
         let current = Display::on(previous);
         // A temporarily unavailable mode or DPI does not retire a live HMONITOR.
         let attached = current.is_ok() || monitor_attached(previous);
-        if self.tracker.policy() == MonitorPolicy::Primary
-            || matches!(
-                reason,
-                WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
-            )
-        {
+        if !matches!(
+            self.tracker.policy(),
+            MonitorPolicy::Cursor | MonitorPolicy::Foreground
+        ) || matches!(
+            reason,
+            WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+        ) {
             self.tracker.request();
         }
         let next = self
@@ -572,15 +568,15 @@ impl App {
 
     fn restore_positions(&self, reason: u32) -> Result<(), Error> {
         if matches!(reason, WM_MOVE | WM_DISPLAYCHANGE) {
-            // Windows may reposition a popup itself while changing desktop topology.
-            let (rect, work) = self.window_bounds();
-            for (window, expected) in [(&self.render_window, rect), (&self.input_window, work)] {
-                let mut actual = RECT::default();
-                // SAFETY: Both HWNDs are owned by this PMv2 thread.
-                unsafe { GetWindowRect(window.0, &mut actual)? };
-                if actual != expected {
-                    window.position(expected)?;
-                }
+            let (rect, _) = self.window_bounds();
+            if self.render_window.rect()? != rect {
+                self.render_window.position(rect)?;
+            }
+            // 系统可能单独挪动弹窗。即使轮廓没变也要复位，沿用窗口内已有的命中区域。
+            if let Some(target) = self.region.window_rect()
+                && self.input_window.rect()? != target
+            {
+                self.input_window.position(target)?;
             }
         }
         Ok(())
@@ -688,10 +684,13 @@ impl App {
                     self.gaps = gaps;
                     self.sync_taskbars(now);
                 }
-                if msg.message == ENVIRONMENT
-                    && let Err(error) = self.environment(&msg, now)
-                {
-                    tracing::warn!(%error, "display transition deferred");
+                if msg.message == ENVIRONMENT {
+                    if let Err(error) = self.environment(&msg, now) {
+                        tracing::warn!(%error, "display transition deferred");
+                    }
+                    if matches!(msg.wParam.0 as u32, WM_DISPLAYCHANGE | WM_WTSSESSION_CHANGE) {
+                        rx.notify_displays();
+                    }
                 }
             }
             if msg.message == CHECK_DEVICE
@@ -1469,6 +1468,10 @@ impl App {
             )?;
         }
         let region_changed = self.captured.is_none() && self.update_region()?;
+        // 输入窗随交互轮廓移动后，按新的客户区原点重新放置分层编辑子窗。
+        if region_changed && self.editor.is_some() {
+            self.sync_editor(now);
+        }
         if region_changed || visibility_changed {
             self.sync_cursor(now)?;
             self.sync_reading_cursor(now)?;

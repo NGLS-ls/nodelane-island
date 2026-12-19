@@ -27,20 +27,48 @@ fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
         .expect("选项须包含当前策略")
 }
 
-fn policy<T: Copy + Eq + 'static, const N: usize>(
+pub(super) fn monitor_options(
+    env: &island_core::prefs::window::Environment,
+) -> Vec<(MonitorPolicy, SharedString)> {
+    let mut options = vec![
+        (MonitorPolicy::Cursor, "跟随光标".into()),
+        (MonitorPolicy::Foreground, "跟随前台窗口".into()),
+        (MonitorPolicy::Primary, "主显示器".into()),
+    ];
+    for (i, info) in env.monitors.iter().enumerate() {
+        let choice = MonitorPolicy::Monitor(info.id);
+        if options.iter().all(|(existing, _)| *existing != choice) {
+            options.push((choice, info.label(i + 1).into()));
+        }
+    }
+    if let policy @ MonitorPolicy::Monitor(_) = env.monitor_policy
+        && options.iter().all(|(existing, _)| *existing != policy)
+    {
+        options.push((policy, "已断开的显示器".into()));
+    }
+    options
+}
+
+fn policy<T: Copy + Eq + 'static, S: Into<SharedString>>(
     label: &'static str,
     value: T,
-    options: [(T, impl Into<SharedString>); N],
+    options: impl IntoIterator<Item = (T, S)>,
     command: fn(T) -> Command,
     locked: bool,
     cx: &Context<Panel>,
 ) -> Div {
-    let selected = selected_index(&options, value);
-    let values = options.each_ref().map(|(item, _)| *item);
+    let (values, names): (Vec<T>, Vec<SharedString>) = options
+        .into_iter()
+        .map(|(v, name)| (v, name.into()))
+        .unzip();
+    let selected = values
+        .iter()
+        .position(|item| *item == value)
+        .expect("选项须包含当前策略");
     combo(
         key(label),
         label,
-        options.map(|(_, name)| name.into()).into(),
+        names,
         selected,
         locked,
         cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
@@ -567,15 +595,12 @@ impl Panel {
         let monitor = policy(
             "目标显示器",
             env.monitor_policy,
-            [
-                (MonitorPolicy::Primary, "主显示器"),
-                (MonitorPolicy::Cursor, "跟随光标"),
-                (MonitorPolicy::Foreground, "跟随前台窗口"),
-            ],
+            monitor_options(env),
             Command::Monitor,
             locked,
             cx,
-        );
+        )
+        .w(control::MONITOR_COMBO);
         let scale = policy(
             "岛的缩放",
             env.scale,
@@ -803,7 +828,52 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Colors, project_links};
+    use super::{Colors, MonitorPolicy, monitor_options, project_links};
+    use island_core::prefs::window::{Environment, MonitorInfo};
+
+    #[test]
+    fn monitor_options_format_connected_labels_and_retain_disconnected_selection() {
+        let mut env = Environment {
+            monitors: vec![
+                MonitorInfo {
+                    id: 0x1111_1111,
+                    name: "DELL U2723QE".into(),
+                    primary: true,
+                },
+                MonitorInfo {
+                    id: 0x2222_2222,
+                    name: String::new(),
+                    primary: false,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let connected: Vec<_> = monitor_options(&env)
+            .into_iter()
+            .map(|(p, l)| (p, l.to_string()))
+            .collect();
+        assert_eq!(
+            connected,
+            vec![
+                (MonitorPolicy::Cursor, "跟随光标".into()),
+                (MonitorPolicy::Foreground, "跟随前台窗口".into()),
+                (MonitorPolicy::Primary, "主显示器".into()),
+                (
+                    MonitorPolicy::Monitor(0x1111_1111),
+                    "1 · DELL U2723QE（主显示器）".into()
+                ),
+                (MonitorPolicy::Monitor(0x2222_2222), "显示器 2".into()),
+            ]
+        );
+
+        env.monitor_policy = MonitorPolicy::Monitor(0xdead_beef);
+        let offline = monitor_options(&env);
+        assert_eq!(
+            offline.last().map(|(p, l)| (*p, l.as_ref())),
+            Some((MonitorPolicy::Monitor(0xdead_beef), "已断开的显示器"))
+        );
+    }
     use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext, Window, prelude::*};
 
     #[derive(Default)]

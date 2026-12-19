@@ -40,7 +40,7 @@ Header 放在入口代码前的第一个块注释里。宿主在执行 Lua 前�
 可选字段：
 
 - `@min_host` 指定最低宿主版本，格式同 `@version`。商店按它和 `@api` 判断兼容性。[临时岛](publication.md#transient)和[循环滚动](views/canvas.md#循环滚动)要求 `0.2.0`，[画布全幅背景](views/canvas.md#全幅背景)和[滚动正文](views/content.md#滚动正文)要求 `0.3.0`，[采样图](views/progress.md#采样图)和[画布](views/canvas.md)的 `transition = "none"` 要求 `0.4.0`，[系统通知](notifications.md)要求 `0.4.1`，[从岛上打开设置](preferences/index.md#从岛上打开设置)、[Activity 活跃状态](publication.md#activity)和 [island.http](http.md) 要求 `0.4.2`，[翻页通知](views/navigation.md#翻页通知)要求 `0.4.4`。取最高要求，保留 `@api 1`。
-  使用[全应用通知订阅](notifications.md)、[正文编辑框](views/content.md#正文编辑框)、[首显页](views/navigation.md#首显页)、[时钟快照与进度绑定](views/progress.md#时钟快照与进度绑定)、[单行滚动](views/content.md#单行滚动)、[片段着色](views/content.md#片段着色)、[图像资源与滤镜](views/content.md#图像资源)或[图像全幅背景](views/canvas.md#全幅背景)时，声明 `@min_host 0.4.7`。
+  使用[全应用通知订阅](notifications.md)、[正文编辑框](views/content.md#正文编辑框)、[首显页](views/navigation.md#首显页)、[时钟快照与进度绑定](views/progress.md#时钟快照与进度绑定)、[单行滚动](views/content.md#单行滚动)、[片段着色](views/content.md#片段着色)、[图像资源与滤镜](views/content.md#图像资源)或[图像全幅背景](views/canvas.md#全幅背景)时，声明 `@min_host 0.4.7`；使用[画布悬停回调](views/canvas.md#悬停回调)时，声明 `@min_host 0.4.9`。
 - `@description`、`@author`、`@tags`：描述、署名、空格分隔的标签。
 - `@icon`：`ui.symbol` 语义名、单个 UTF-8 码位或插件内相对图片路径。
 - `@license`、`@source`：SPDX 许可表达式、HTTPS 仓库链接。

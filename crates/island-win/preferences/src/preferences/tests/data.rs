@@ -10,7 +10,9 @@ use island_core::{
         PrefsNode, PrefsPage, PrefsTone, PreviewResponse, SettingSpec, SettingType, SettingValue,
         SettingsSchema, Subpage, Subview, SummaryMetric,
         store::{Action, Item, Screenshot, Source, Status},
-        window::{Activity, AppUpdate, ChannelEdit, Installer, Plugin, Session, UpdateStage},
+        window::{
+            Activity, AppUpdate, ChannelEdit, Installer, MonitorInfo, Plugin, Session, UpdateStage,
+        },
     },
     stage::WindowMode,
     view::{DecodedImage, TextStyle, View},
@@ -299,6 +301,7 @@ pub fn apply(s: &mut Snapshot, command: &Command) {
             );
         }
         Command::Hotkey(value) => s.environment.hotkey = *value,
+        Command::Monitor(value) => s.environment.monitor_policy = *value,
         Command::DockPosition(value) => s.environment.dock_position = *value,
         Command::Scale(value) => s.environment.scale = *value,
         Command::MinimalThreshold(value) => s.environment.minimal_threshold = *value,
@@ -498,6 +501,19 @@ pub fn catalog() -> Snapshot {
     s.environment.update = AppUpdate::Current;
     s.environment.luajit = "LuaJIT 2.1".into();
     s.environment.active_hotkey = Some(s.environment.hotkey.binding);
+    s.environment.monitors = vec![
+        MonitorInfo {
+            id: 0x1111_1111,
+            name: "DELL U2723QE".into(),
+            primary: true,
+        },
+        MonitorInfo {
+            id: 0x2222_2222,
+            name: "LG HDR 4K".into(),
+            primary: false,
+        },
+    ]
+    .into();
     s.placements = vec![DetachedGroup {
         members: vec![ActivityId::new("music", "live")],
         placement: Placement::clamped(0.75, 0.25),

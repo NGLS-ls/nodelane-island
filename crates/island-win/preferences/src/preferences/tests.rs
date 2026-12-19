@@ -1268,6 +1268,52 @@ fn environment() {
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
     click(&prefs, 80., 348.);
+    click(&prefs, 950., 143.);
+    thread::sleep(Duration::from_millis(200));
+    shot(&prefs, "environment-monitor-open");
+    for _ in 0..3 {
+        keypress(&prefs, "down");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Monitor(
+            0x1111_1111
+        )))
+    ));
+    shot(&prefs, "environment-monitor-primary");
+    click(&prefs, 950., 143.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Monitor(
+            0x2222_2222
+        )))
+    ));
+    shot(&prefs, "environment-monitor");
+    let full_monitors = drive(&prefs, |p, _, cx| {
+        let env = &mut Arc::make_mut(&mut p.snapshot).environment;
+        let saved = env.monitors.clone();
+        env.monitors = env.monitors[..1].into();
+        cx.notify();
+        saved
+    });
+    shot(&prefs, "environment-monitor-disconnected");
+    drive(&prefs, move |p, _, cx| {
+        Arc::make_mut(&mut p.snapshot).environment.monitors = full_monitors;
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 950., 143.);
+    for _ in 0..4 {
+        keypress(&prefs, "up");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Cursor))
+    ));
     drive(&prefs, |p, _, cx| {
         Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
             edge: island_core::DockEdge::Right,

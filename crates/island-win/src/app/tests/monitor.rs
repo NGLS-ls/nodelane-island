@@ -39,16 +39,22 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
     let start = Instant::now();
     assert_eq!(app.tracker.policy(), MonitorPolicy::Primary);
     assert!(registered_mouse().is_none());
+    let primary_id = crate::attached_monitors()[0].id;
     for policy in [
         MonitorPolicy::Cursor,
         MonitorPolicy::Cursor,
         MonitorPolicy::Foreground,
+        MonitorPolicy::Monitor(0xdead_beef),
+        MonitorPolicy::Monitor(primary_id),
         MonitorPolicy::Primary,
         MonitorPolicy::Cursor,
     ] {
         tx.send(Input::MonitorPolicy(policy))?;
         assert!(app.messages(&rx, start, &mut |_| {})?);
         assert_eq!(app.tracker.policy(), policy);
+        if matches!(policy, MonitorPolicy::Primary | MonitorPolicy::Monitor(_)) {
+            assert_eq!(app.target, primary_monitor());
+        }
         let registration = registered_mouse().map(|d| (d.hwndTarget, d.dwFlags));
         assert_eq!(
             registration,
@@ -512,14 +518,14 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     // SAFETY: Query capture, region and screen bounds on the fixture's own UI thread.
     unsafe {
         assert_ne!(GetCapture(), app.input_window.0);
-        for (window, expected) in [
-            (&app.render_window, primary.rect),
-            (&app.input_window, primary.work),
-        ] {
-            let mut actual = RECT::default();
-            GetWindowRect(window.0, &mut actual)?;
-            assert_eq!(actual, expected);
-        }
+        let mut render = RECT::default();
+        GetWindowRect(app.render_window.0, &mut render)?;
+        assert_eq!(render, primary.rect);
+        let mut input = RECT::default();
+        GetWindowRect(app.input_window.0, &mut input)?;
+        assert_ne!(input, primary.work);
+        assert!(input.left >= primary.work.left && input.top >= primary.work.top);
+        assert!(input.right <= primary.work.right && input.bottom <= primary.work.bottom);
     }
     let _region = OwnedRegion::from_window(app.input_window.0);
     CURSOR.set(None);
@@ -716,5 +722,65 @@ fn top_bar_extends_input_region_to_monitor_top_and_leaves_bar_sides_passthrough(
     assert!(!region.contains(POINT { x: 200, y: 35 }, input));
     assert!(!region.contains(POINT { x: 100, y: 18 }, input));
     assert!(!region.contains(POINT { x: 1100, y: 18 }, input));
+    Ok(())
+}
+
+#[test]
+fn attached_monitors_report_primary_first_and_notify_subscribers_on_topology_messages()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let monitors = crate::attached_monitors();
+    assert!(!monitors.is_empty());
+    assert!(monitors[0].primary);
+    assert!(monitors.iter().skip(1).all(|m| !m.primary));
+    assert_eq!(
+        Desktop::monitor_for_id(monitors[0].id),
+        Some(primary_monitor())
+    );
+
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    let initial = tx.display_generation();
+    let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = observed.clone();
+    let reader = tx.clone();
+    let sub = tx.subscribe_displays(move || {
+        seen.store(
+            reader.display_generation(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    // SAFETY: 向本夹具持有的渲染窗口投递非拓扑 ENVIRONMENT 通知（移动与常规系统设置广播）。
+    for unrelated in [WM_MOVE, WM_SETTINGCHANGE] {
+        unsafe {
+            PostMessageW(
+                Some(app.render_window.0),
+                ENVIRONMENT,
+                WPARAM(unrelated as usize),
+                LPARAM(0),
+            )?;
+        }
+    }
+    assert!(app.messages(&rx, start, &mut |_| {})?);
+    assert_eq!(tx.display_generation(), initial);
+    assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // SAFETY: 模拟 WM_DISPLAYCHANGE 触发的 ENVIRONMENT 通知。
+    unsafe {
+        PostMessageW(
+            Some(app.render_window.0),
+            ENVIRONMENT,
+            WPARAM(WM_DISPLAYCHANGE as usize),
+            LPARAM(0),
+        )?;
+    }
+    assert!(app.messages(&rx, start, &mut |_| {})?);
+    assert_eq!(tx.display_generation(), initial + 1);
+    assert_eq!(
+        observed.load(std::sync::atomic::Ordering::SeqCst),
+        initial + 1
+    );
+    drop(sub);
     Ok(())
 }

@@ -24,6 +24,7 @@ mod top_bar;
 pub use app::run;
 pub use keyboard::HotkeyStatus;
 pub use mailbox::InputSender;
+pub use native::attached_monitors;
 pub use notification_icon::{
     NotificationActivation, NotificationEvent, NotificationIcon, NotificationMenuItem,
     launch_and_wait_ready, open_path, open_text_file,

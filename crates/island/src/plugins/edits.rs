@@ -9,7 +9,7 @@ use island_core::{
     prefs::{SettingKind, SettingValue, window::ChannelEdit},
     stage::{HidePolicy, WindowMode},
 };
-use island_script::{PluginSpec, dock_position_to_toml, setting_to_toml};
+use island_script::{PluginSpec, dock_position_to_toml, monitor_policy_to_toml, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
 use std::{path::Path, sync::Arc};
 use toml::Value;
@@ -318,12 +318,11 @@ impl Runtime {
     }
 
     pub(super) fn monitor(&self, policy: MonitorPolicy) -> Result<()> {
-        let value = match policy {
-            MonitorPolicy::Primary => "primary",
-            MonitorPolicy::Cursor => "cursor",
-            MonitorPolicy::Foreground => "foreground",
-        };
-        self.submit(vec![edit(&["monitor_policy"], "cursor", value)])
+        self.submit(vec![edit(
+            &["monitor_policy"],
+            "cursor",
+            monitor_policy_to_toml(policy),
+        )])
     }
 
     pub(super) fn dock_position(&self, position: DockPosition) -> Result<()> {

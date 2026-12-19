@@ -243,7 +243,7 @@
 ---@class IslandCanvasOptions: IslandViewOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同一画布直接换图，不中断循环滚动。
 ---@field scroll? { axis: "x"|"y", period_ms: integer } # 宿主 0.2.0 起。每 500–60000 ms 向右或向下滚过一幅。预览和降低动态效果时静止。
----@field on_hover? fun(x: number?, y: number?) # 开发版。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景不支持。
+---@field on_hover? fun(x: number?, y: number?) # 宿主 0.4.9 起。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景不支持。
 
 ---@class IslandSeriesOptions: IslandColorOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同类采样图直接更新读数和波形进度，不逐点形变或淡换。

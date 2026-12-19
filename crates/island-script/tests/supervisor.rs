@@ -637,15 +637,24 @@ fn display_policies_reach_the_stage_on_startup_edits_and_config_removal() {
     assert_reduced_display(&apply(rescan(), false), 75, DockPosition::BottomLeft);
     fs::write(
         &file,
-        "monitor_policy = 'foreground'\ndock_position = 'bottom_left'\nscale_percent = 75\nminimal_threshold_percent = 30\nreduced_motion = 'full'\nfullscreen_hide = false",
+        "monitor_policy = 'monitor:A3F109c2'\ndock_position = 'bottom_left'\nscale_percent = 75\nminimal_threshold_percent = 30\nreduced_motion = 'full'\nfullscreen_hide = false",
     )
     .unwrap();
     assert!(matches!(
         apply(rescan(), false).as_slice(),
         [
-            Input::MonitorPolicy(MonitorPolicy::Foreground),
+            Input::MonitorPolicy(MonitorPolicy::Monitor(0xa3f1_09c2)),
             Input::ReducedMotionPolicy(ReducedMotionPolicy::Full)
         ]
+    ));
+    fs::write(
+        &file,
+        "monitor_policy = 'foreground'\ndock_position = 'bottom_left'\nscale_percent = 75\nminimal_threshold_percent = 30\nreduced_motion = 'full'\nfullscreen_hide = false",
+    )
+    .unwrap();
+    assert!(matches!(
+        apply(rescan(), false).as_slice(),
+        [Input::MonitorPolicy(MonitorPolicy::Foreground)]
     ));
     fs::remove_file(&file).unwrap();
     assert_display_defaults(&apply(rescan(), true));
@@ -700,6 +709,12 @@ fn invalid_display_edits_keep_the_policies_and_removing_just_the_keys_restores_d
             42,
         ),
         ("monitor_policy = 'invalid-monitor'", "invalid-monitor", 43),
+        ("monitor_policy = 'monitor:1234'", "monitor:1234", 48),
+        (
+            "monitor_policy = 'monitor:1234567g'",
+            "monitor:1234567g",
+            49,
+        ),
         ("scale_percent = 130", "scale_percent", 44),
         ("dock_position = 'invalid-dock'", "invalid-dock", 45),
         (

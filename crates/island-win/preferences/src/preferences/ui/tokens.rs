@@ -98,6 +98,7 @@ pub mod control {
     pub const BUTTON_X: Pixels = px(14.);
     pub const SEARCH: Pixels = px(220.);
     pub const SHORTCUT: Pixels = px(224.);
+    pub const MONITOR_COMBO: Pixels = px(248.);
     pub const COMBO: Pixels = px(180.);
     pub const COMBO_X: Pixels = px(11.);
     pub const DOCK_SCREEN: Pixels = px(136.);

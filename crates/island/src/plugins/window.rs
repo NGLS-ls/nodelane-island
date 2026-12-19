@@ -137,6 +137,8 @@ struct Window {
     runtime: Arc<Runtime>,
     diagnostics: DiagnosticsSubscription,
     _hotkey: Box<dyn Send>,
+    _displays: Box<dyn Send>,
+    display_generation: u64,
     state: Snapshot,
     selected: Option<Arc<str>>,
     inspecting: bool,
@@ -152,6 +154,10 @@ impl Window {
     fn connect(controls: Arc<tray::Tray>, runtime: Arc<Runtime>) -> Result<Self> {
         let routes = runtime.routes.clone();
         let diagnostics = routes.subscribe_diagnostics()?;
+        let display_routes = routes.clone();
+        let displays = controls
+            .ui
+            .subscribe_displays(move || display_routes.notify_diagnostics());
         let hotkey = controls
             .ui
             .subscribe_hotkey(move || routes.notify_diagnostics());
@@ -164,6 +170,8 @@ impl Window {
             runtime,
             diagnostics,
             _hotkey: Box::new(hotkey),
+            _displays: Box::new(displays),
+            display_generation: 0,
             selected: None,
             inspecting: false,
             generation: None,

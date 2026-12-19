@@ -16,6 +16,8 @@ const PRIMARY: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(1));
 const CURSOR: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(2));
 const FOREGROUND: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(3));
 const FORMER: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(4));
+const NAMED: HMONITOR = HMONITOR(std::ptr::without_provenance_mut(5));
+const NAMED_ID: u32 = 0x0102_0304;
 
 thread_local! {
     pub(crate) static FOREGROUND_SAMPLE: Cell<(u64, HWND)> = const { Cell::new((0, HWND(std::ptr::null_mut()))) };
@@ -30,17 +32,20 @@ fn each_policy_selects_its_live_target_and_the_same_monitor_needs_no_move() {
     let sample = |p| {
         Some(match p {
             MonitorPolicy::Primary => PRIMARY,
+            MonitorPolicy::Monitor(NAMED_ID) => NAMED,
+            MonitorPolicy::Monitor(_) => PRIMARY,
             MonitorPolicy::Cursor => CURSOR,
             MonitorPolicy::Foreground => FOREGROUND,
         })
     };
     for (policy, monitor) in [
         (MonitorPolicy::Primary, PRIMARY),
+        (MonitorPolicy::Monitor(NAMED_ID), NAMED),
         (MonitorPolicy::Cursor, CURSOR),
         (MonitorPolicy::Foreground, FOREGROUND),
     ] {
         let mut selection = Selection { pending: true };
-        let pinned = policy == MonitorPolicy::Primary;
+        let pinned = matches!(policy, MonitorPolicy::Primary | MonitorPolicy::Monitor(_));
         let check_frame = || {
             assert!(!pinned, "Primary scanned the frame");
             false
@@ -158,6 +163,37 @@ fn unplug_forces_primary_then_resamples_following_once_even_without_another_even
         assert_eq!(next, (policy != MonitorPolicy::Primary).then_some(CURSOR));
         assert!(!selection.pending);
     }
+
+    // 指定显示器断开时经策略采样回退主屏；重新接回触发环境通知后自动迁回指定屏。
+    let mut selection = Selection { pending: false };
+    assert_eq!(
+        selection.next(
+            MonitorPolicy::Monitor(NAMED_ID),
+            None,
+            true,
+            || panic!("fixed monitor policy scanned frame"),
+            |p| {
+                assert_eq!(p, MonitorPolicy::Monitor(NAMED_ID));
+                Some(PRIMARY)
+            }
+        ),
+        Some(PRIMARY)
+    );
+    assert!(!selection.pending);
+    selection.pending = true;
+    assert_eq!(
+        selection.next(
+            MonitorPolicy::Monitor(NAMED_ID),
+            Some(PRIMARY),
+            true,
+            || panic!("fixed monitor policy scanned frame"),
+            |p| {
+                assert_eq!(p, MonitorPolicy::Monitor(NAMED_ID));
+                Some(NAMED)
+            }
+        ),
+        Some(NAMED)
+    );
 }
 
 #[test]

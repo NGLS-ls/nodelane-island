@@ -37,11 +37,17 @@ struct HotkeyState {
     notify: Option<Weak<dyn Fn() + Send + Sync>>,
 }
 
+struct DisplayState {
+    generation: u64,
+    notify: Option<Weak<dyn Fn() + Send + Sync>>,
+}
+
 struct Wake {
     event: OwnedHandle,
     ui: ThreadId,
     quitting: AtomicBool,
     hotkey: Mutex<HotkeyState>,
+    displays: Mutex<DisplayState>,
     monitor_point: Arc<Mutex<(i32, i32)>>,
 }
 
@@ -71,6 +77,29 @@ impl InputSender {
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
         self.wake
             .hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify = Some(Arc::downgrade(&notify));
+        notify
+    }
+
+    pub fn display_generation(&self) -> u64 {
+        self.wake
+            .displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// 在偏好窗口存续期间订阅显示器拓扑变化。新订阅替换旧订阅，回调在 UI 线程只负责唤醒。
+    #[must_use = "保留订阅直至偏好窗口关闭"]
+    pub fn subscribe_displays(
+        &self,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> impl Drop + Send + Sync + 'static {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+        self.wake
+            .displays
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .notify = Some(Arc::downgrade(&notify));
@@ -174,6 +203,17 @@ impl InputReceiver {
         }
     }
 
+    pub fn notify_displays(&self) {
+        let notify = {
+            let mut state = self.wake.displays.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1).max(1);
+            state.notify.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
     pub fn quitting(&self) -> bool {
         self.wake.quitting.load(Ordering::Acquire)
     }
@@ -195,6 +235,10 @@ pub(crate) fn channel(
         ui: thread::current().id(),
         quitting: AtomicBool::new(false),
         hotkey: Mutex::default(),
+        displays: Mutex::new(DisplayState {
+            generation: 1,
+            notify: None,
+        }),
         monitor_point: monitor_point.clone(),
     });
     let (queue, rx) = mpsc::sync_channel(CAPACITY);
