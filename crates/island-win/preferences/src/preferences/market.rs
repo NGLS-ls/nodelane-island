@@ -10,7 +10,7 @@ use gpui_component::{
 use island_core::prefs::{
     PluginHealth, PluginIcon,
     store::{Action, Item, Source, Status},
-    window::Plugin,
+    window::{Plugin, PluginSource},
 };
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ pub(super) fn source_name(source: &Source, all: &[Source]) -> SharedString {
 
 enum Layer {
     Sources,
+    LocalPlugins,
     Store,
 }
 
@@ -247,6 +248,7 @@ impl Panel {
             match layer {
                 Layer::Store => self.send(Command::Store(Action::CloseDetail), cx),
                 Layer::Sources => self.market.sources = Sources::default(),
+                Layer::LocalPlugins => {}
             }
             state.restore(&self.focus, w, cx);
             cx.notify();
@@ -347,6 +349,7 @@ impl Panel {
         );
         let mut drawer = match layer {
             Layer::Sources => self.source_drawer(cx),
+            Layer::LocalPlugins => self.local_plugins_drawer(cx),
             Layer::Store => match &self.snapshot.store.detail {
                 Some(item) if !loading => self.store_drawer(item, cx),
                 _ => {
@@ -380,7 +383,7 @@ impl Panel {
         }
         let weak = cx.weak_entity();
         let width = match layer {
-            Layer::Sources => drawer::SOURCES,
+            Layer::Sources | Layer::LocalPlugins => drawer::SOURCES,
             Layer::Store => (w.viewport_size().width * drawer::STORE_RATIO)
                 .clamp(drawer::STORE_MIN, drawer::STORE_MAX),
         };
@@ -455,6 +458,12 @@ impl Panel {
             )
             .when(tab == INSTALLED, |r| {
                 r.child(
+                    button("local-plugins", "本地插件").on_click(cx.listener(|p, _, w, cx| {
+                        p.market.layer = Some((Layer::LocalPlugins, DrawerState::open(w, cx)));
+                        cx.notify();
+                    })),
+                )
+                .child(
                     button("import", "导入插件包")
                         .disabled(busy || self.picking)
                         .on_click(cx.listener(|p, _, w, cx| p.pick(Pick::Package, w, cx))),
@@ -663,24 +672,30 @@ impl Panel {
         let c = self.colors;
         let id = p.id.clone();
         let enabled = p.policy.enabled;
-        let link = self
-            .plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
-            .child(identity(
-                c,
-                tile_icon(
+        let link =
+            self.plugin_link(&id, format!("打开 {} 的设置", p.name), cx)
+                .child(identity(
                     c,
-                    &id,
-                    p.icon.as_ref(),
-                    p.image.as_deref().and_then(|i| self.images.get(i)),
-                    tile::ICON,
-                ),
-                &p.name,
-                p.author.as_deref(),
-                version(c, None, &p.version),
-            ))
-            .when_some(p.description.clone(), |d, text| {
-                d.child(description(c, text))
-            });
+                    tile_icon(
+                        c,
+                        &id,
+                        p.icon.as_ref(),
+                        p.image.as_deref().and_then(|i| self.images.get(i)),
+                        tile::ICON,
+                    ),
+                    &p.name,
+                    p.author.as_deref(),
+                    match p.source_kind {
+                        PluginSource::Managed => version(c, None, &p.version),
+                        PluginSource::Local(_) => version(c, None, &p.version)
+                            .child(div().flex_shrink_0().child("· 本地")),
+                        PluginSource::Development => version(c, None, &p.version)
+                            .child(div().flex_shrink_0().child("· 开发")),
+                    },
+                ))
+                .when_some(p.description.clone(), |d, text| {
+                    d.child(description(c, text))
+                });
         let (status, ink) = match p.health {
             PluginHealth::Disabled => ("已停用", c.secondary),
             PluginHealth::Running => ("运行中", c.positive),

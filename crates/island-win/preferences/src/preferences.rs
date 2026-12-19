@@ -4,6 +4,7 @@ mod channels;
 mod environment;
 mod form;
 mod installed;
+mod local_plugins;
 mod market;
 mod navigation;
 mod overview;

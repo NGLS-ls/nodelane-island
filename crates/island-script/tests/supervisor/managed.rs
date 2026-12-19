@@ -591,3 +591,149 @@ fn installed_uses_records_only_and_development_watches_the_requested_directory()
         ));
     }
 }
+
+#[test]
+fn local_plugins_load_hot_reload_and_yield_to_managed_packages() {
+    let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Temp::new();
+    let root = fixture.0.join("packages");
+    let config = fixture.0.join("config/config.toml");
+    let locals = fixture.0.join("locals");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir_all(&locals).unwrap();
+
+    // 单文件本地插件
+    let single = locals.join("single.lua");
+    write_entry(
+        &locals,
+        "single.lua",
+        "local-single",
+        "island.activity {priority=21}",
+    );
+
+    // 目录本地插件（含辅助 Lua 模块）
+    let dir_plugin = locals.join("dir-plugin");
+    fs::create_dir_all(&dir_plugin).unwrap();
+    fs::write(dir_plugin.join("helper.lua"), "return 33\n").unwrap();
+    fs::write(
+        dir_plugin.join("init.lua"),
+        entry_with_header(
+            "local-dir",
+            "",
+            "local p = require('helper'); island.activity {priority=p}",
+        ),
+    )
+    .unwrap();
+
+    // 与受管插件冲突的本地插件
+    let conflict = locals.join("conflict.lua");
+    write_entry(
+        &locals,
+        "conflict.lua",
+        "demo",
+        "island.activity {priority=13}",
+    );
+
+    // 非法项：相对路径、受管目录内、缺少 init.lua、坏 Header
+    let empty_dir = locals.join("empty-dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let bad = locals.join("bad.lua");
+    fs::write(&bad, "--[[bad]]").unwrap();
+    let managed = release("demo", 1);
+    install(
+        &root,
+        &managed,
+        Mode::Initial,
+        "island.activity {priority=44}",
+    );
+
+    let toml_path = |p: &Path| toml::Value::String(p.to_string_lossy().into_owned()).to_string();
+    let write_cfg = |entries: &[String]| {
+        fs::write(
+            &config,
+            format!(
+                "auto_hide_dock = true\nlocal_plugins = [{}]\n",
+                entries.join(", ")
+            ),
+        )
+        .unwrap();
+    };
+    let inside_packages = root.join("p-demo/v1.0.0-1");
+    write_cfg(&[
+        toml_path(&single),
+        toml_path(&dir_plugin),
+        toml_path(&conflict),
+        "\"relative.lua\"".into(),
+        toml_path(&inside_packages),
+        toml_path(&empty_dir),
+        toml_path(&bad),
+    ]);
+
+    let rt = Runtime::open(&fixture.0);
+    rt.until_upserts(&[("local-single", 21), ("local-dir", 33), ("demo", 44)]);
+    let snap = rt.routes.diagnostics();
+    assert!(snap.globals.auto_hide_dock);
+    assert_eq!(snap.globals.local_plugins_error_line, None);
+    assert_eq!(snap.plugins.len(), 3);
+    assert!(
+        rt.routes
+            .plugin_spec("local-single")
+            .unwrap()
+            .origin
+            .starts_with("Island-file-")
+    );
+    assert!(rt.routes.plugin_spec("local-dir").unwrap().directory_plugin);
+    assert!(
+        rt.routes
+            .plugin_spec("demo")
+            .unwrap()
+            .origin
+            .starts_with("Island-key-")
+    );
+    assert!(snap.rejected.iter().any(|r| r.path == conflict));
+    assert!(
+        snap.rejected
+            .iter()
+            .any(|r| r.path == Path::new("relative.lua"))
+    );
+    assert!(snap.rejected.iter().any(|r| r.path == inside_packages));
+    assert!(snap.rejected.iter().any(|r| r.path == empty_dir));
+    assert!(snap.rejected.iter().any(|r| r.path == bad));
+
+    // 单文件热重载
+    write_entry(
+        &locals,
+        "single.lua",
+        "local-single",
+        "island.activity {priority=29}",
+    );
+    rt.until(|i| upsert(i, "local-single", 29));
+
+    // 目录插件辅助模块热重载
+    fs::write(dir_plugin.join("helper.lua"), "return 37\n").unwrap();
+    rt.until(|i| upsert(i, "local-dir", 37));
+
+    // 卸载受管插件后，同 ID 本地插件接管
+    assert!(uninstall(&root, "demo").unwrap());
+    rt.host.as_ref().unwrap().refresh_preferences();
+    rt.until(|i| upsert(i, "demo", 13));
+    assert!(
+        rt.routes
+            .plugin_spec("demo")
+            .unwrap()
+            .origin
+            .starts_with("Island-file-")
+    );
+
+    // local_plugins 类型错误不影响已加载插件与全局设置
+    fs::write(&config, "auto_hide_dock = false\nlocal_plugins = 7\n").unwrap();
+    rt.until(|i| matches!(i, Input::AutoHideDock(false)));
+    rt.wait_for_scan();
+    assert_eq!(
+        rt.routes.diagnostics().globals.local_plugins_error_line,
+        Some(2)
+    );
+    assert!(rt.routes.plugin_spec("local-single").is_none());
+    // 源码文件绝不被宿主删除
+    assert!(single.is_file() && dir_plugin.join("init.lua").is_file());
+}

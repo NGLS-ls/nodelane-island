@@ -615,6 +615,7 @@ mod tests {
             author: None,
             description: None,
             source: Default::default(),
+            source_kind: Default::default(),
             directory_plugin: false,
             icon: None,
             image: None,

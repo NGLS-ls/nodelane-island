@@ -396,9 +396,9 @@ impl Coordinator {
         self.paths.config_dir = config.clone();
         self.paths.state_dir = std::path::absolute(&self.paths.state_dir)?;
         fs::create_dir_all(&config)?;
-        // 配置先布防；只有开发入口会在发现时再订阅源码目录。
+        // 配置先布防；只有开发入口或本地插件会在发现时再订阅对应路径。
         self.watches
-            .update(&config, None, &self.deferred, &self.changes)?;
+            .update(&config, None, &[], &self.deferred, &self.changes)?;
         let _ = armed.send(());
         self.host
             .router
@@ -497,9 +497,14 @@ impl Coordinator {
                     self.paths.development.as_deref(),
                     pending,
                     self.host.plugins(),
-                    |development| {
-                        self.watches
-                            .update(config, development, &self.deferred, &self.changes)
+                    |development, locals| {
+                        self.watches.update(
+                            config,
+                            development,
+                            locals,
+                            &self.deferred,
+                            &self.changes,
+                        )
                     },
                 )
                 .map_err(|error| (&error).into())

@@ -643,6 +643,7 @@ pub fn catalog() -> Snapshot {
             author: Some(author.into()),
             description: Some(description.into()),
             source: Default::default(),
+            source_kind: Default::default(),
             directory_plugin: false,
             icon: PluginIcon::parse(symbol),
             image: None,

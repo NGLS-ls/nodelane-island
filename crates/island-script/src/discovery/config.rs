@@ -11,7 +11,12 @@ use island_core::{
     stage::{HidePolicy, ReducedMotionPolicy},
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, io, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use toml::{Spanned, Table, Value};
 use toml_edit::{ImDocument, Item};
 use tracing::warn;
@@ -48,6 +53,8 @@ pub(super) struct Config {
     pub maximized_allowlist: Arc<[String]>,
     #[serde(skip)]
     notification_sources: Option<Item>,
+    #[serde(skip)]
+    local_plugins: Option<Item>,
     hotkey_enabled: Option<Spanned<Value>>,
     hotkey: Option<Spanned<Value>>,
     #[serde(skip)]
@@ -191,6 +198,7 @@ impl Config {
         })?;
         let mut globals = doc.into_table();
         let notification_sources = globals.remove("notification_sources");
+        let local_plugins = globals.remove("local_plugins");
         let plugins = globals.remove("plugins");
         if let Some(item) = &plugins
             && item.as_table_like().is_none()
@@ -208,8 +216,38 @@ impl Config {
         })?;
         config.plugins = plugins;
         config.notification_sources = notification_sources;
+        config.local_plugins = local_plugins;
         config.source = source;
         Ok(config)
+    }
+
+    // 本地插件列表独立校验。无效项不阻断其他配置或插件加载。
+    pub(super) fn local_plugins(&self) -> (Vec<(PathBuf, usize)>, Option<usize>) {
+        let Some(item) = &self.local_plugins else {
+            return (Vec::new(), None);
+        };
+        let line = |span: Option<std::ops::Range<usize>>| {
+            line_at(&self.source, 1, span.map_or(0, |s| s.start))
+        };
+        let Some(values) = item.as_array() else {
+            return (Vec::new(), Some(line(item.span())));
+        };
+        let mut paths = Vec::new();
+        let mut first_error = None;
+        for value in values {
+            let at = line(value.span());
+            let Some(text) = value.as_str() else {
+                first_error.get_or_insert(at);
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.contains(char::is_control) {
+                first_error.get_or_insert(at);
+                continue;
+            }
+            paths.push((PathBuf::from(trimmed), at));
+        }
+        (paths, first_error)
     }
 
     // 通知路由独立校验。无效项不继承旧授权，也不阻断其他来源和插件的装卸。

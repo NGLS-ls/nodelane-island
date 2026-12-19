@@ -766,6 +766,9 @@ impl Panel {
         if let Some(error) = &env.notification_error {
             diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
         }
+        if let Some(error) = &env.local_plugins_error {
+            diagnostics = diagnostics.child(info_bar(c, Severity::Warning, error.clone()));
+        }
         if env.log_failed {
             diagnostics = diagnostics.child(info_bar(
                 c,

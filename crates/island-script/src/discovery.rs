@@ -15,7 +15,7 @@ use island_core::{
 };
 use mlua::{IntoLua, Lua, Table, Value};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs,
     io::{self, Read},
     os::windows::fs::OpenOptionsExt,
@@ -47,6 +47,8 @@ pub struct PluginSpec {
     id_line: usize,
     /// Absolute path of the single file or directory plugin's init.lua.
     pub source: PathBuf,
+    /// Original configured path in `local_plugins` when loaded as a user local plugin.
+    pub local_entry: Option<PathBuf>,
     /// True for a directory plugin whose entry point is init.lua.
     pub directory_plugin: bool,
     /// The exact source whose Header was accepted by discovery.
@@ -63,6 +65,17 @@ impl PluginSpec {
 
     pub(crate) fn managed(&self) -> bool {
         self.origin.starts_with(crate::managed::ORIGIN)
+    }
+
+    pub fn source_kind(&self) -> island_core::prefs::window::PluginSource {
+        use island_core::prefs::window::PluginSource;
+        if self.managed() {
+            PluginSource::Managed
+        } else if let Some(entry) = &self.local_entry {
+            PluginSource::Local(entry.clone())
+        } else {
+            PluginSource::Development
+        }
     }
 }
 
@@ -81,6 +94,8 @@ pub struct Discovery {
     pub hide_policy: HidePolicy,
     pub(crate) notification_sources: Option<crate::notifications::Grants>,
     pub(crate) notification_error_line: Option<usize>,
+    pub local_plugins: Vec<PathBuf>,
+    pub(crate) local_plugins_error_line: Option<usize>,
     /// 快捷键单独校验，错误不阻断其他偏好和插件发现。
     pub hotkey: Result<HotkeyConfig, DiscoveryError>,
     pub rejected: Vec<RejectedEntry>,
@@ -201,7 +216,36 @@ impl DiscoveryError {
 /// 无头开发夹具只读取 `config_dir/plugins` 下的插件。
 pub fn discover(config_dir: &Path) -> Result<Discovery, DiscoveryError> {
     let dir = config_dir.join("plugins");
-    discover_watching(config_dir, None, Some(&dir), None, &[], |_| Ok(())).map(|(found, _)| found)
+    discover_watching(config_dir, None, Some(&dir), None, &[], |_, _| Ok(()))
+        .map(|(found, _)| found)
+}
+
+/// 供偏好窗口添加本地插件前复用完整校验。
+pub fn validate_local_plugin(
+    path: &Path,
+    packages_root: Option<&Path>,
+) -> Result<PluginSpec, DiscoveryError> {
+    let managed_root = packages_root.and_then(|p| p.canonicalize().ok());
+    read_local_plugin(path, managed_root.as_deref()).map_err(|error| DiscoveryError {
+        path: error.path,
+        source: Box::new(match error.line {
+            Some(line) => ReadError::Invalid {
+                line,
+                reason: error.reason,
+            },
+            None => ReadError::Io(io::Error::other(error.reason)),
+        }),
+    })
+}
+
+/// Windows 大小写不敏感路径键，用于 local_plugins 去重与移除匹配。
+pub(crate) fn local_plugin_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_lowercase()
 }
 
 /// 包内入口与本地发现共用完整 Header 校验；解析时尚未选定安装来源。
@@ -217,16 +261,14 @@ pub(crate) fn discover_watching(
     development: Option<&Path>,
     pending: Option<String>,
     previous: &[PluginSpec],
-    watch: impl FnOnce(Option<&Path>) -> io::Result<()>,
+    watch: impl FnOnce(Option<&Path>, &[PathBuf]) -> io::Result<()>,
 ) -> Result<(Discovery, Vec<String>), DiscoveryError> {
     let path = std::path::absolute(config_dir)
         .map_err(|e| DiscoveryError::at(config_dir, e))?
         .join("config.toml");
     let config = Config::read(&path, pending).map_err(|e| DiscoveryError::at(&path, e))?;
-    // 受管目录及指向其中入口的链接不能作为开发源码加载。
-    let managed_root = development
-        .and(packages)
-        .and_then(|p| p.canonicalize().ok());
+    // 受管目录及指向其中入口的链接不能作为开发源码或本地插件加载。
+    let managed_root = packages.and_then(|p| p.canonicalize().ok());
     let development = development
         .map(|dir| std::path::absolute(dir).map_err(|e| DiscoveryError::at(dir, e)))
         .transpose()?;
@@ -243,8 +285,20 @@ pub(crate) fn discover_watching(
             io::Error::other("开发目录不能位于受管插件目录内"),
         ));
     }
+    let (raw_locals, local_plugins_error_line) = config.local_plugins();
+    let mut seen_locals = BTreeSet::new();
+    let mut local_plugins = Vec::with_capacity(raw_locals.len());
+    let mut watch_locals = Vec::with_capacity(raw_locals.len());
+    for (entry, _) in raw_locals {
+        if seen_locals.insert(local_plugin_key(&entry)) {
+            if entry.is_absolute() && !in_packages(&entry) {
+                watch_locals.push(entry.clone());
+            }
+            local_plugins.push(entry);
+        }
+    }
     // 先布防再读取入口，避免丢失发现期间的保存事件。
-    watch(development.as_deref()).map_err(|e| DiscoveryError::at(config_dir, e))?;
+    watch(development.as_deref(), &watch_locals).map_err(|e| DiscoveryError::at(config_dir, e))?;
 
     let mut plugins = BTreeMap::new();
     let mut rejected = Vec::new();
@@ -252,6 +306,18 @@ pub(crate) fn discover_watching(
         let entries = entries(dir).map_err(|e| DiscoveryError::at(dir, e))?;
         scan(
             entries.filter(|entry| !entry.as_ref().is_ok_and(|spec| in_packages(&spec.source))),
+            &path,
+            &config,
+            &mut plugins,
+            &mut rejected,
+        );
+    }
+    // 优先级：受管插件 > --dev-plugins > local_plugins。
+    if !local_plugins.is_empty() {
+        scan(
+            local_plugins
+                .iter()
+                .map(|entry| read_local_plugin(entry, managed_root.as_deref())),
             &path,
             &config,
             &mut plugins,
@@ -302,6 +368,8 @@ pub(crate) fn discover_watching(
         },
         notification_sources,
         notification_error_line,
+        local_plugins,
+        local_plugins_error_line,
         rejected,
     };
     Ok((found, removed))
@@ -367,6 +435,66 @@ fn duplicate(plugin: PluginSpec, preferred: &Path) -> RejectedEntry {
         reason: format!("@id {} 冲突，优先来源：{}", plugin.id, preferred.display()),
         retain: None,
     }
+}
+
+fn read_local_plugin(
+    path: &Path,
+    managed_root: Option<&Path>,
+) -> Result<PluginSpec, RejectedEntry> {
+    let reject = |p: &Path, reason: String| RejectedEntry {
+        path: p.into(),
+        line: None,
+        reason,
+        retain: None,
+    };
+    if !path.is_absolute() {
+        return Err(reject(path, "本地插件路径必须是绝对路径".into()));
+    }
+    let in_packages = |target: &Path| {
+        managed_root.is_some_and(|root| target.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    };
+    if in_packages(path) {
+        return Err(reject(path, "本地插件不能位于受管插件目录内".into()));
+    }
+    let metadata = fs::metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            reject(path, e.to_string())
+        } else {
+            RejectedEntry::new(path, e.into())
+        }
+    })?;
+    let (source, directory_plugin) = if metadata.is_dir() {
+        let init = path.join("init.lua");
+        match fs::metadata(&init) {
+            Ok(meta) if meta.is_file() => (init, true),
+            Ok(_) => return Err(reject(path, "目录插件缺少 init.lua".into())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(reject(path, "目录插件缺少 init.lua".into()));
+            }
+            Err(error) => return Err(RejectedEntry::new(&init, error.into())),
+        }
+    } else if metadata.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lua"))
+    {
+        (path.to_path_buf(), false)
+    } else {
+        return Err(reject(
+            path,
+            "本地插件仅支持 .lua 文件或包含 init.lua 的目录".into(),
+        ));
+    };
+    if in_packages(&source) {
+        return Err(reject(&source, "本地插件不能位于受管插件目录内".into()));
+    }
+    let script = read_source(&source).map_err(|e| RejectedEntry::new(&source, e.into()))?;
+    let origin = crate::Credentials::file_origin(&source)
+        .map_err(|error| RejectedEntry::new(&source, error.into()))?;
+    let mut spec = header::parse(&source, Some(origin), script.into(), directory_plugin)
+        .map_err(|error| RejectedEntry::new(&source, error))?;
+    spec.local_entry = Some(path.to_path_buf());
+    Ok(spec)
 }
 
 fn read_plugin(path: &Path) -> Result<Option<PluginSpec>, RejectedEntry> {

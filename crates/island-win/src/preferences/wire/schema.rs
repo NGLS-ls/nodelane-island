@@ -86,6 +86,8 @@ variants!(
     Reload(id),
     Retry(id),
     Enable(id, enabled),
+    AddLocalPlugin(path),
+    RemoveLocalPlugin(path),
     NotificationSource(generation, source, enabled),
     Priorities(items),
     Return(ids),
@@ -139,6 +141,7 @@ record!(
     Snapshot,
     store,
     dev_root,
+    local_plugins,
     plugins,
     detail,
     rejected,
@@ -171,6 +174,7 @@ record!(
     active_hotkey,
     hotkey_error,
     notification_error,
+    local_plugins_error,
     log_failed,
     version,
     luajit,
@@ -240,6 +244,7 @@ variants!(
     Activity { resident },
     Alert { level, enabled }
 );
+variants!(PluginSource, Managed, Local(path), Development);
 record!(
     Plugin,
     id,
@@ -249,6 +254,7 @@ record!(
     author,
     description,
     source,
+    source_kind,
     directory_plugin,
     icon,
     image,

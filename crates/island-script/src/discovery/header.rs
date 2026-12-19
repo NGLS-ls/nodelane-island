@@ -164,6 +164,7 @@ pub(super) fn parse(
         schema,
         settings_diagnostics: Vec::new(),
         source: source.into(),
+        local_entry: None,
         directory_plugin,
         script,
         settings,

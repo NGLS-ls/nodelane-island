@@ -1066,6 +1066,85 @@ fn source_commands_preserve_manual_edits_and_an_explicit_empty_list() -> Result<
     })
 }
 
+#[test]
+fn local_plugin_commands_validate_persist_and_preserve_sources() -> Result<()> {
+    isolated_window(|controls, dir| {
+        let locals = dir.parent().unwrap().join("locals");
+        fs::create_dir_all(&locals)?;
+        let file = locals.join("extra.lua");
+        let script = "--[[\n==IslandPlugin==\n@id local-extra\n@name 本地扩展\n@version 0.1.0\n@api 1\n==/IslandPlugin==\n]]\nisland.activity { priority = 18 }\n";
+        fs::write(&file, script)?;
+        let empty_dir = locals.join("missing-init");
+        fs::create_dir_all(&empty_dir)?;
+        let bad = locals.join("broken.lua");
+        fs::write(&bad, "--[[ not a header ]]")?;
+        let plugin_dir = locals.join("dir-ext");
+        fs::create_dir_all(&plugin_dir)?;
+        fs::write(
+            plugin_dir.join("init.lua"),
+            "--[[\n==IslandPlugin==\n@id local-dir-ext\n@name 目录扩展\n@version 0.1.0\n@api 1\n==/IslandPlugin==\n]]\nisland.activity { priority = 19 }\n",
+        )?;
+
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+
+        assert!(
+            window
+                .command(Command::AddLocalPlugin(empty_dir))
+                .unwrap_err()
+                .contains("init.lua")
+        );
+        assert!(window.command(Command::AddLocalPlugin(bad)).is_err());
+
+        window.dispatch(Command::AddLocalPlugin(file.clone()))?;
+        let snap = until(&mut window, |s| {
+            s.plugins.iter().any(|p| p.id.as_ref() == "local-extra")
+        });
+        assert_eq!(snap.local_plugins.len(), 1);
+        assert!(matches!(
+            &snap.plugins.iter().find(|p| p.id.as_ref() == "local-extra").unwrap().source_kind,
+            PluginSource::Local(entry) if entry == &file
+        ));
+        assert!(
+            window
+                .command(Command::AddLocalPlugin(file.clone()))
+                .unwrap_err()
+                .contains("已添加")
+        );
+
+        window.dispatch(Command::AddLocalPlugin(plugin_dir.clone()))?;
+        until(&mut window, |s| {
+            s.plugins.iter().any(|p| p.id.as_ref() == "local-dir-ext")
+        });
+
+        let saved = runtime.writers.config.overrides()?;
+        assert_eq!(saved["local_plugins"].as_array().unwrap().len(), 2);
+
+        window.dispatch(Command::RemoveLocalPlugin(file.clone()))?;
+        let snap = until(&mut window, |s| {
+            !s.plugins.iter().any(|p| p.id.as_ref() == "local-extra")
+        });
+        assert_eq!(snap.local_plugins.len(), 1);
+        assert!(file.is_file());
+
+        window.dispatch(Command::RemoveLocalPlugin(plugin_dir.clone()))?;
+        until(&mut window, |s| s.local_plugins.is_empty());
+        assert!(plugin_dir.join("init.lua").is_file());
+
+        // 未登记的 .lua 文件禁止经 Open::Source 打开
+        assert!(
+            window
+                .command(Command::Open(Open::Source(file)))
+                .unwrap_err()
+                .contains("仅可打开")
+        );
+
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
+    })
+}
+
 fn isolated_window(exercise: fn(Arc<tray::Tray>, PathBuf) -> Result<()>) -> Result<()> {
     let Some(dir) = isolated_installation()? else {
         return Ok(());

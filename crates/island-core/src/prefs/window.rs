@@ -44,6 +44,14 @@ pub struct Activity {
     pub detached: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PluginSource {
+    #[default]
+    Managed,
+    Local(PathBuf),
+    Development,
+}
+
 #[derive(Clone)]
 pub struct Plugin {
     pub id: Arc<str>,
@@ -53,6 +61,7 @@ pub struct Plugin {
     pub author: Option<String>,
     pub description: Option<String>,
     pub source: PathBuf,
+    pub source_kind: PluginSource,
     pub directory_plugin: bool,
     pub icon: Option<PluginIcon>,
     pub image: Option<Arc<DecodedImage>>,
@@ -145,6 +154,8 @@ pub struct Snapshot {
     pub store: Arc<super::store::Catalog>,
     /// 只有显式开发目录中的 Lua 入口才允许从偏好窗口打开源码。
     pub dev_root: Option<PathBuf>,
+    /// config.toml 中登记的本地插件路径（含失效或冲突项，按配置顺序）。
+    pub local_plugins: Arc<[PathBuf]>,
     /// 仅诊断更新时重建，页面和预览回包共享同一份插件列表。
     pub plugins: Arc<[Plugin]>,
     /// 仅该插件附带完整的 Settings、凭据状态和日志；切换详情时避免渲染旧值。
@@ -192,6 +203,7 @@ pub struct Environment {
     pub active_hotkey: Option<Hotkey>,
     pub hotkey_error: Option<String>,
     pub notification_error: Option<String>,
+    pub local_plugins_error: Option<String>,
     pub log_failed: bool,
     pub version: String,
     pub luajit: String,
@@ -215,6 +227,7 @@ impl Default for Environment {
             active_hotkey: None,
             hotkey_error: None,
             notification_error: None,
+            local_plugins_error: None,
             log_failed: false,
             version: String::new(),
             luajit: String::new(),
@@ -304,6 +317,8 @@ pub enum Command {
     Reload(Arc<str>),
     Retry(Arc<str>),
     Enable(Arc<str>, bool),
+    AddLocalPlugin(PathBuf),
+    RemoveLocalPlugin(PathBuf),
     NotificationSource(u64, String, bool),
     Priorities(Vec<(Arc<str>, Option<u8>)>),
     Return(Vec<ActivityId>),

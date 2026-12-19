@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use interaction::Preview;
 use island_core::{
     activity::ChannelId,
-    prefs::window::{AppUpdate, Command, Open, Snapshot},
+    prefs::window::{AppUpdate, Command, Open, PluginSource, Snapshot},
     stage::Input,
 };
 use island_script::{DiagnosticsSubscription, PrefsSession};
@@ -84,7 +84,7 @@ impl Backend for Unavailable {
             Command::Resume => self.controls.set_paused(false),
             Command::Inspect(_) | Command::Select(_) => Ok(()),
             Command::Open(open) if matches!(self.mode, tray::Mode::Installed) => {
-                open_location(open, None)
+                open_location(open, None, &[])
             }
             _ => return Err(self.error.to_string()),
         }
@@ -100,7 +100,11 @@ impl Backend for Unavailable {
     }
 }
 
-fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
+fn open_location(
+    open: Open,
+    dev_root: Option<&std::path::Path>,
+    local_sources: &[PathBuf],
+) -> Result<()> {
     match open {
         Open::Config => tray::edit_config()?,
         Open::Logs | Open::State => {
@@ -116,11 +120,11 @@ fn open_location(open: Open, dev_root: Option<&std::path::Path>) -> Result<()> {
         }
         Open::Source(path) => {
             ensure!(
-                dev_root.is_some_and(|root| path.starts_with(root))
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")),
-                "仅可打开开发目录中的插件源码"
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                    && (dev_root.is_some_and(|root| path.starts_with(root))
+                        || local_sources.iter().any(|allowed| allowed == &path)),
+                "仅可打开开发目录或已登记的本地插件源码"
             );
             open_text_file(&path)?;
         }
@@ -205,6 +209,19 @@ impl Window {
                     self.trial.take_if(|trial| trial.channel.plugin == id);
                 }
             }
+            Command::AddLocalPlugin(path) => runtime.add_local_plugin(path)?,
+            Command::RemoveLocalPlugin(path) => {
+                if let Some(plugin) = self
+                    .state
+                    .plugins
+                    .iter()
+                    .find(|p| matches!(&p.source_kind, PluginSource::Local(e) if e == &path))
+                {
+                    let id = plugin.id.clone();
+                    self.trial.take_if(|trial| trial.channel.plugin == id);
+                }
+                runtime.remove_local_plugin(path)?;
+            }
             Command::NotificationSource(generation, source, enabled) => {
                 runtime.notification_source(generation, source, enabled)?;
             }
@@ -288,7 +305,26 @@ impl Window {
                 self.state.environment.autostart = enabled;
             }
             Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
-            Command::Open(open) => open_location(open, runtime.dev_root.as_deref())?,
+            Command::Open(open) => {
+                let mut local_sources: Vec<PathBuf> = self
+                    .state
+                    .plugins
+                    .iter()
+                    .filter(|p| matches!(p.source_kind, PluginSource::Local(_)))
+                    .map(|p| p.source.clone())
+                    .collect();
+                for entry in self.state.local_plugins.iter() {
+                    if entry
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                    {
+                        local_sources.push(entry.clone());
+                    } else {
+                        local_sources.push(entry.join("init.lua"));
+                    }
+                }
+                open_location(open, runtime.dev_root.as_deref(), &local_sources)?;
+            }
             Command::Accessibility => bail!("此操作需要偏好窗口"),
         }
         Ok(())

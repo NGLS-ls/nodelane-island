@@ -11,7 +11,7 @@ use island_core::{
 };
 use island_script::{PluginSpec, dock_position_to_toml, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use toml::Value;
 
 pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
@@ -20,6 +20,15 @@ pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
         HotkeyStatus::Conflict { active, .. } => active,
         HotkeyStatus::Disabled => None,
     }
+}
+
+fn local_plugin_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_lowercase()
 }
 
 fn edit(path: &[&str], default: impl Into<Value>, value: impl Into<Value>) -> ConfigEdit {
@@ -93,6 +102,82 @@ impl Runtime {
     pub(super) fn enable(&self, id: &str, enabled: bool) -> Result<()> {
         self.spec(id)?;
         self.submit(vec![edit(&["plugins", id, "enabled"], true, enabled)])
+    }
+
+    pub(super) fn add_local_plugin(&self, path: std::path::PathBuf) -> Result<()> {
+        self.writable()?;
+        let clean = std::path::absolute(&path).context("无效的本地插件路径")?;
+        let spec = island_script::validate_local_plugin(
+            &clean,
+            island_script::managed::root().ok().as_deref(),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let config = &self.writers.config;
+        let original = config.overrides()?.remove("local_plugins");
+        let mut entries = match &original {
+            None => Vec::new(),
+            Some(value) => value
+                .as_array()
+                .context("请先修复 config.toml 中的 local_plugins")?
+                .clone(),
+        };
+        if entries.iter().any(|v| !v.is_str()) {
+            bail!("请先修复 config.toml 中的 local_plugins");
+        }
+        let key = local_plugin_key(&clean);
+        if entries
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|existing| local_plugin_key(Path::new(existing.trim())) == key)
+        {
+            bail!("该本地插件已添加");
+        }
+        if self.routes.plugin_spec(&spec.id).is_some() {
+            bail!("@id {} 与已加载插件冲突", spec.id);
+        }
+        entries.push(Value::String(clean.to_string_lossy().into_owned()));
+        let change = edit(
+            &["local_plugins"],
+            Value::Array(Vec::new()),
+            Value::Array(entries),
+        );
+        config.submit_if_current(change, original)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
+    }
+
+    pub(super) fn remove_local_plugin(&self, path: std::path::PathBuf) -> Result<()> {
+        self.writable()?;
+        let target_text = path.to_string_lossy();
+        let target_key = local_plugin_key(&path);
+        let config = &self.writers.config;
+        let original = config.overrides()?.remove("local_plugins");
+        let Some(value) = &original else {
+            return Ok(());
+        };
+        let mut entries = value
+            .as_array()
+            .context("config.toml 中的 local_plugins 应为路径数组")?
+            .clone();
+        let before = entries.len();
+        entries.retain(|v| {
+            let Some(existing) = v.as_str() else {
+                return true;
+            };
+            let trimmed = existing.trim();
+            trimmed != target_text && local_plugin_key(Path::new(trimmed)) != target_key
+        });
+        if entries.len() == before {
+            return Ok(());
+        }
+        let change = edit(
+            &["local_plugins"],
+            Value::Array(Vec::new()),
+            Value::Array(entries),
+        );
+        config.submit_if_current(change, original)?;
+        self.supervisor.refresh_preferences();
+        Ok(())
     }
 
     pub(super) fn notification_source(

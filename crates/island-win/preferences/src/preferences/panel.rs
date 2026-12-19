@@ -339,6 +339,13 @@ impl Panel {
                     {
                         p.open_package(path, w, cx)
                     }
+                    (Pick::LocalFile | Pick::LocalDir, Ok(Some(path)))
+                        if p.page == Page::Plugins
+                            && p.detail.is_none()
+                            && p.snapshot.config_error.is_none() =>
+                    {
+                        p.send(Command::AddLocalPlugin(path), cx);
+                    }
                     (Pick::Application(mode), Ok(Some(path)))
                         if p.page == Page::Environment && p.snapshot.config_error.is_none() =>
                     {

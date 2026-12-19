@@ -88,6 +88,8 @@ pub struct GlobalPreferences {
     pub hotkey_error: Option<ConfigDiagnostic>,
     /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
     pub notification_error_line: Option<usize>,
+    pub local_plugins: Vec<PathBuf>,
+    pub local_plugins_error_line: Option<usize>,
 }
 
 impl Default for GlobalPreferences {
@@ -105,6 +107,8 @@ impl Default for GlobalPreferences {
             hotkey: HotkeyConfig::default(),
             hotkey_error: None,
             notification_error_line: None,
+            local_plugins: Vec::new(),
+            local_plugins_error_line: None,
         }
     }
 }
@@ -366,6 +370,8 @@ impl Diagnostics {
                 .unwrap_or(catalog.globals.hotkey),
             hotkey_error: found.hotkey.as_ref().err().map(Into::into),
             notification_error_line: found.notification_error_line,
+            local_plugins: found.local_plugins.clone(),
+            local_plugins_error_line: found.local_plugins_error_line,
         };
         catalog.rejected = std::mem::take(&mut found.rejected);
         catalog.config_error = None;

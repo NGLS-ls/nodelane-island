@@ -4,7 +4,7 @@ use gpui_component::{Disableable, button::ButtonVariants, tooltip::Tooltip};
 use island_core::prefs::{
     PluginHealth, Subpage,
     store::Action,
-    window::{Open, Plugin},
+    window::{Open, Plugin, PluginSource},
 };
 
 // 诊断是宿主分段，不占插件的子页 ID。动态页迟到或重排时，不能跟着旧下标切页。
@@ -232,6 +232,19 @@ impl Panel {
                     .disabled(self.store_busy() || pending)
                     .on_click(uninstall),
             );
+        } else if matches!(plugin.source_kind, PluginSource::Local(_)) {
+            let remove = cx.listener(move |p, _, w, cx| {
+                if p.commit_fields(w, cx) {
+                    p.leave_when_ready(Leave::Uninstall, w, cx);
+                }
+            });
+            header = header.child(
+                button("remove-local-plugin", "移除")
+                    .danger()
+                    .outline()
+                    .disabled(self.snapshot.config_error.is_some() || pending)
+                    .on_click(remove),
+            );
         }
         header
     }
@@ -250,6 +263,15 @@ impl Panel {
                 format!("将停止并移除插件 {id}。设置、渠道策略、停放位置和本机凭据会保留。重装同一签名的插件后会沿用已选的系统通知来源。"),
                 "卸载",
                 Command::Store(Action::Uninstall(id.to_string())),
+                w,
+                cx,
+            );
+        } else if let PluginSource::Local(entry) = &plugin.source_kind {
+            self.confirm(
+                format!("移除本地插件「{}」？", plugin.name),
+                "将停止运行并从配置中移除此本地插件路径，不会删除磁盘上的源码文件。设置、渠道策略、停放位置和本机凭据会保留。".into(),
+                "移除",
+                Command::RemoveLocalPlugin(entry.clone()),
                 w,
                 cx,
             );
@@ -380,12 +402,16 @@ impl Panel {
             .child(heading("诊断").flex_1())
             .child(copy);
         let source = &plugin.source;
-        if !self.snapshot.store.managed.contains(plugin.id.as_ref())
-            && self
+        let can_open_source = match plugin.source_kind {
+            PluginSource::Local(_) => true,
+            PluginSource::Development => self
                 .snapshot
                 .dev_root
                 .as_ref()
-                .is_some_and(|root| source.starts_with(root))
+                .is_some_and(|root| source.starts_with(root)),
+            PluginSource::Managed => false,
+        };
+        if can_open_source
             && source
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))

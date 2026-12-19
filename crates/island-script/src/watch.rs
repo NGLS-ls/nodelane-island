@@ -218,6 +218,8 @@ impl Notifications {
 struct Interest {
     subtree: bool,
     entries: BTreeSet<OsString>,
+    files: BTreeSet<OsString>,
+    sibling_dlls: bool,
 }
 
 impl Interest {
@@ -238,12 +240,43 @@ impl Interest {
                 .next()
                 .is_some_and(|c| !c.as_os_str().as_encoded_bytes().starts_with(b"."))
         } else {
-            (change == Change::Entry || path.as_os_str().eq_ignore_ascii_case("config.toml"))
+            let name = path.as_os_str();
+            if self
+                .files
+                .iter()
+                .any(|file| name.eq_ignore_ascii_case(file))
+            {
+                return true;
+            }
+            if self.sibling_dlls
+                && path.components().count() == 1
+                && !name.as_encoded_bytes().starts_with(b".")
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            {
+                return true;
+            }
+            change == Change::Entry
                 && self
                     .entries
                     .iter()
-                    .any(|name| path.as_os_str().eq_ignore_ascii_case(name))
+                    .any(|entry| name.eq_ignore_ascii_case(entry))
         }
+    }
+}
+
+fn watch_ancestor(plan: &mut BTreeMap<PathBuf, Interest>, target: &Path) {
+    if let Some(parent) = target.ancestors().skip(1).find(|p| p.is_dir())
+        && let Some(first) = target
+            .strip_prefix(parent)
+            .ok()
+            .and_then(|p| p.components().next())
+    {
+        plan.entry(parent.into())
+            .or_default()
+            .entries
+            .insert(first.as_os_str().to_owned());
     }
 }
 
@@ -252,33 +285,40 @@ pub(crate) struct WatchSet(BTreeMap<PathBuf, Watch>);
 
 impl WatchSet {
     /// A nonrecursive parent watch also observes replacement of the watched directory
-    /// itself. For a missing development directory, watch its nearest existing ancestor.
+    /// itself. For a missing development directory or local plugin, watch its nearest
+    /// existing ancestor.
     pub fn update(
         &mut self,
         config: &Path,
         development: Option<&Path>,
+        local_plugins: &[PathBuf],
         edits: &Changes,
         notifications: &Arc<Notifications>,
     ) -> io::Result<()> {
         let mut plan = BTreeMap::<PathBuf, Interest>::new();
         plan.entry(config.to_owned())
             .or_default()
-            .entries
+            .files
             .insert("config.toml".into());
         if let Some(dir) = development {
             if dir.is_dir() {
                 plan.entry(dir.to_owned()).or_default().subtree = true;
             }
-            if let Some(parent) = dir.ancestors().skip(1).find(|p| p.is_dir())
-                && let Some(first) = dir
-                    .strip_prefix(parent)
-                    .ok()
-                    .and_then(|p| p.components().next())
+            watch_ancestor(&mut plan, dir);
+        }
+        for path in local_plugins {
+            if path.is_dir() {
+                plan.entry(path.to_owned()).or_default().subtree = true;
+                watch_ancestor(&mut plan, path);
+            } else if let Some(parent) = path.parent().filter(|p| p.is_dir())
+                && let Some(name) = path.file_name()
             {
-                plan.entry(parent.into())
-                    .or_default()
-                    .entries
-                    .insert(first.as_os_str().to_owned());
+                let entry = plan.entry(parent.to_owned()).or_default();
+                entry.files.insert(name.to_owned());
+                entry.sibling_dlls = true;
+                watch_ancestor(&mut plan, parent);
+            } else {
+                watch_ancestor(&mut plan, path);
             }
         }
         self.0.retain(|path, _| plan.contains_key(path));
@@ -527,5 +567,26 @@ mod tests {
             &[],
         ));
         assert!(matches!(edits, Changes::Overflow));
+    }
+
+    #[test]
+    fn nonrecursive_interest_filters_local_file_sibling_dlls_and_config() {
+        let mut interest = Interest::default();
+        interest.files.insert("quota.lua".into());
+        interest.files.insert("config.toml".into());
+        interest.sibling_dlls = true;
+        interest.entries.insert("cpu-meter".into());
+
+        assert!(interest.accepts(Path::new("QUOTA.LUA"), Change::Modified));
+        assert!(interest.accepts(Path::new("quota.lua"), Change::Entry));
+        assert!(interest.accepts(Path::new("config.toml"), Change::Modified));
+        assert!(interest.accepts(Path::new("helper.dll"), Change::Modified));
+        assert!(interest.accepts(Path::new("helper.DLL"), Change::Entry));
+        assert!(!interest.accepts(Path::new(".hidden.dll"), Change::Modified));
+        assert!(!interest.accepts(Path::new("unrelated.lua"), Change::Modified));
+        assert!(!interest.accepts(Path::new("unrelated.txt"), Change::Entry));
+        assert!(!interest.accepts(Path::new("sub/nested.dll"), Change::Modified));
+        assert!(!interest.accepts(Path::new("cpu-meter"), Change::Modified));
+        assert!(interest.accepts(Path::new("cpu-meter"), Change::Entry));
     }
 }

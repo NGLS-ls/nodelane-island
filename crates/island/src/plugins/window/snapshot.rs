@@ -131,6 +131,7 @@ fn plugin(
         author: spec.author.clone(),
         description: spec.description.clone(),
         source: spec.source.clone(),
+        source_kind: spec.source_kind(),
         directory_plugin: spec.directory_plugin,
         icon: spec.icon.clone(),
         image,
@@ -180,6 +181,10 @@ impl Window {
         environment.notification_error = globals.notification_error_line.map(|line| {
             format!("config.toml 第 {line} 行的系统通知来源无效。notification_sources 应按插件列出应用 ID 数组，\"*\" 表示全应用订阅。已忽略无效项。")
         });
+        environment.local_plugins_error = globals.local_plugins_error_line.map(|line| {
+            format!("config.toml 第 {line} 行的 local_plugins 无效。local_plugins 应为绝对路径字符串数组，已忽略无效项。")
+        });
+        state.local_plugins = globals.local_plugins.into();
         environment.hotkey = globals.hotkey;
         let hotkey = self.controls.ui.hotkey_status();
         environment.active_hotkey = active_hotkey(hotkey);

@@ -18,7 +18,16 @@ DIR/
 
 - 仅本次启动监听 `DIR`。保存触发热重载。忽略以 `.` 开头的文件和目录。
 - 单文件用 `.lua`；带资源、辅助 Lua 或 DLL 的插件用目录和 `init.lua`。两者都要写 [Header](header.md)。
-- 正式模式按安装记录加载。同 ID 的已安装插件优先。程序旁的 `plugins/` 仅供初装。
+- 正式模式按安装记录加载受管插件，也支持通过「插件与偏好 → 插件 → 已安装 → 本地插件」或 `config.toml` 顶层 `local_plugins` 显式登记本地未打包插件并热重载：
+
+```toml
+local_plugins = [
+  "D:\\dev\\plugins\\quota.lua",
+  "D:\\dev\\plugins\\cpu-meter",
+]
+```
+
+- 优先级为：同 `@id` 的已安装受管插件 > `--dev-plugins` > `local_plugins`。程序旁的 `plugins/` 仅供初装，不会被隐式扫描。
 - LuaLS 选择 `LuaJIT`，将宿主 `sdk/lua` 加入 `workspace.library`。LuaJIT 没有 `//` 和内置 `utf8`，64 位整数可用 `ffi.new("int64_t", value)`。
 
 ## 订阅事件

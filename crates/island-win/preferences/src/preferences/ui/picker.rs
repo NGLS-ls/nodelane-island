@@ -8,8 +8,9 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::GetActiveWindow,
             Shell::{
-                Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog,
-                IFileOpenDialog, SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+                FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+                SIGDN_FILESYSPATH,
             },
         },
     },
@@ -20,6 +21,8 @@ use windows::{
 pub enum Pick {
     Package,
     Application(WindowMode),
+    LocalFile,
+    LocalDir,
 }
 
 pub async fn pick_file(kind: Pick) -> std::result::Result<Option<PathBuf>, String> {
@@ -40,19 +43,29 @@ pub async fn pick_file(kind: Pick) -> std::result::Result<Option<PathBuf>, Strin
 
 fn choose(owner: HWND, kind: Pick) -> Result<Option<PathBuf>> {
     let _sta = Apartment::init()?;
-    // SAFETY: COM 对象和过滤器在同一 STA 使用；复制系统返回的路径后释放任务内存。
+    // SAFETY: COM 对象和过滤器在同一 STA 使用；目录选择不设置文件类型过滤；复制系统返回的路径后释放任务内存。
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)?;
-        let (name, spec) = match kind {
-            Pick::Package => (w!("NodeLane Island 插件包 (*.island)"), w!("*.island")),
-            Pick::Application(_) => (w!("应用程序 (*.exe)"), w!("*.exe")),
-        };
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: name,
-            pszSpec: spec,
-        }])?;
+        let options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        match kind {
+            Pick::LocalDir => {
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?;
+            }
+            Pick::Package | Pick::Application(_) | Pick::LocalFile => {
+                dialog.SetOptions(options | FOS_FILEMUSTEXIST)?;
+                let (name, spec) = match kind {
+                    Pick::Package => (w!("NodeLane Island 插件包 (*.island)"), w!("*.island")),
+                    Pick::Application(_) => (w!("应用程序 (*.exe)"), w!("*.exe")),
+                    Pick::LocalFile => (w!("NodeLane Island 本地插件 (*.lua)"), w!("*.lua")),
+                    Pick::LocalDir => unreachable!(),
+                };
+                dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                    pszName: name,
+                    pszSpec: spec,
+                }])?;
+            }
+        }
         if let Err(err) = dialog.Show(Some(owner)) {
             return if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 Ok(None)
