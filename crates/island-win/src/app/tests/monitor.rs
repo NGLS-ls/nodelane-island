@@ -39,16 +39,22 @@ fn mailbox_switches_the_background_mouse_registration_and_drops_it_on_exit() -> 
     let start = Instant::now();
     assert_eq!(app.tracker.policy(), MonitorPolicy::Primary);
     assert!(registered_mouse().is_none());
+    let primary_id = crate::attached_monitors()[0].id;
     for policy in [
         MonitorPolicy::Cursor,
         MonitorPolicy::Cursor,
         MonitorPolicy::Foreground,
+        MonitorPolicy::Monitor(0xdead_beef),
+        MonitorPolicy::Monitor(primary_id),
         MonitorPolicy::Primary,
         MonitorPolicy::Cursor,
     ] {
         tx.send(Input::MonitorPolicy(policy))?;
         assert!(app.messages(&rx, start, &mut |_| {})?);
         assert_eq!(app.tracker.policy(), policy);
+        if matches!(policy, MonitorPolicy::Primary | MonitorPolicy::Monitor(_)) {
+            assert_eq!(app.target, primary_monitor());
+        }
         let registration = registered_mouse().map(|d| (d.hwndTarget, d.dwFlags));
         assert_eq!(
             registration,
@@ -92,6 +98,15 @@ fn check_widths(app: &App, expected: &[(POINT, usize)]) -> Result<crate::Pixels,
     Ok(image)
 }
 
+fn timer_activity() -> Input {
+    let Input::Command(HostCommand::Upsert(mut item)) = activity("timer", 1) else {
+        unreachable!()
+    };
+    item.views.compact_leading = Some(View::symbol("Clock"));
+    item.views.compact_trailing = Some(View::text("25:00", TextStyle::Metric));
+    Input::Command(HostCommand::Upsert(item))
+}
+
 #[test]
 #[ignore = "需要主屏底部任务栏两侧各有至少 184 DIP 空隙"]
 fn real_taskbar_drag_and_hit_regions() -> Result<(), Error> {
@@ -112,29 +127,35 @@ fn real_taskbar_drag_and_hit_regions() -> Result<(), Error> {
     }
     println!("taskbar: {:?}, scale={}", app.gaps, d.scale);
     let mut now = start.elapsed();
-    let Input::Command(HostCommand::Upsert(mut item)) = activity("timer", 1) else {
-        unreachable!()
-    };
-    item.views.compact_leading = Some(View::symbol("Clock"));
-    item.views.compact_trailing = Some(View::text("25:00", TextStyle::Metric));
-    app.stage
-        .handle(Input::Command(HostCommand::Upsert(item)), now);
+    app.stage.handle(timer_activity(), now);
     settle(&mut app.stage, &mut now);
     let mid = (d.work.bottom + d.rect.bottom) / 2;
     let center = (d.rect.left + d.rect.right) / 2;
     let export = std::env::var_os("ISLAND_EXPORT_TASKBAR_FRAMES");
     let mut frames = Vec::new();
-    for (name, x, y) in [
-        ("before", center, d.work.bottom - 20),
-        ("left", d.rect.left + 20, mid),
-        ("right", d.rect.right - 20, mid),
-        ("out", center, d.work.bottom - 100),
+    let timer = |app: &App| {
+        let frame = app.stage.frame();
+        let b = frame.blobs.iter().find(|b| b.owner.is_some()).unwrap();
+        (d.screen(b.contour.center), b.taskbar_slot)
+    };
+    for (name, x, y, detached) in [
+        ("before", center, d.work.bottom - 20, false),
+        ("left", d.rect.left + 20, mid, false),
+        ("right", d.rect.right - 20, mid, false),
+        ("out", center, d.work.bottom - 100, false),
+        ("detached-left", d.rect.left + 20, mid, true),
+        ("detached-right", d.rect.right - 20, mid, true),
+        ("detached-out", center, d.work.bottom - 100, true),
     ] {
-        let down = d.screen(app.stage.frame().blobs[0].contour.center);
+        let (press, release) = if detached {
+            (WM_LBUTTONDOWN, WM_LBUTTONUP)
+        } else {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP)
+        };
         for (msg, p) in [
-            (WM_RBUTTONDOWN, down),
+            (press, timer(&app).0),
             (WM_MOUSEMOVE, POINT { x, y }),
-            (WM_RBUTTONUP, POINT { x, y }),
+            (release, POINT { x, y }),
             (WM_MOUSELEAVE, POINT { x, y }),
         ] {
             app.pointer_message(&mouse_screen(&app, msg, p), now)?;
@@ -142,22 +163,22 @@ fn real_taskbar_drag_and_hit_regions() -> Result<(), Error> {
         app.messages(&receiver, start, &mut |_| {})?;
         settle(&mut app.stage, &mut now);
         app.draw(false, now)?;
-        let dock = d.screen(app.stage.frame().blobs[0].contour.center);
+        let (point, slot) = timer(&app);
         println!(
-            "{name}: {dock:?}, slot={:?}, clock={}",
-            app.stage.taskbar_slot(),
+            "{name}: {point:?}, slot={slot:?}, clock={}",
             app.needs_clock()
         );
-        assert_eq!(dock.y >= d.work.bottom, y == mid);
+        assert_eq!(point.y >= d.work.bottom, y == mid);
+        assert_eq!(app.stage.taskbar_slot().is_some(), !detached && y == mid);
         if y == mid {
-            assert_eq!(dock.x < center, x < center);
+            assert_eq!(point.x < center, x < center);
             app.input_window.show()?;
-            let hit = app.input_at(dock);
+            let hit = app.input_at(point);
             let outside = app.input_at(POINT { x: center, y: mid });
             app.input_window.visible(false);
             assert!(hit && !outside);
         }
-        let pixels = check_widths(&app, &[(dock, (168. * d.scale).round() as usize)])?;
+        let pixels = check_widths(&app, &[(point, (168. * d.scale).round() as usize)])?;
         if export.is_some() {
             frames.push((name, pixels));
         }
@@ -186,7 +207,7 @@ fn mixed_dpi_screens() -> [Display; 2] {
 }
 
 #[test]
-fn taskbar_on_mixed_dpi_secondary_releases_hits_as_soon_as_the_gap_closes() -> Result<(), Error> {
+fn mixed_dpi_taskbars_release_both_hits_as_soon_as_the_gaps_close() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
     let mut now = Duration::ZERO;
@@ -195,49 +216,68 @@ fn taskbar_on_mixed_dpi_secondary_releases_hits_as_soon_as_the_gap_closes() -> R
         d
     });
     let desktop = Desktop::new(vec![(1, primary), (2, secondary)]);
-    app.apply_layout(app.target, secondary, Some(desktop), now)?;
+    app.apply_layout(app.target, primary, Some(desktop), now)?;
+    app.stage.handle(timer_activity(), now);
+    settle(&mut app.stage, &mut now);
+    // 首份 UIA 快照前就跨屏松手，随后 Dock 和单元分别占用自己屏幕的右侧。
+    let down = primary.screen(app.stage.frame().blobs[0].contour.center);
+    let drop = POINT { x: -150, y: 729 };
+    for (msg, p) in [
+        (WM_LBUTTONDOWN, down),
+        (WM_MOUSEMOVE, drop),
+        (WM_LBUTTONUP, drop),
+    ] {
+        app.pointer_message(&mouse_screen(&app, msg, p), now)?;
+    }
     app.stage.handle(
         Input::DockPosition(island_core::DockPosition::TaskbarRight),
         now,
     );
-    app.stage.handle(activity("timer", 1), now);
+    app.stage.handle(activity("dock", 1), now);
     let policy = HidePolicy {
         maximized: true,
         ..Default::default()
     };
     app.stage.handle(Input::HidePolicy(policy, None), now);
     settle(&mut app.stage, &mut now);
-    let center = POINT { x: -438, y: 729 };
+    let dock = POINT { x: 808, y: 876 };
+    let timer = POINT { x: -438, y: 729 };
     // 托盘左侧刚好容纳 184 DIP，随后被窗口列表挤掉一个物理像素。
-    for width in [276, 275, 276] {
-        if width == 275 {
+    for loss in [0, 1, 0] {
+        if loss > 0 {
             // 最大化在任务栏内不唤醒宿主，下一条消息才是空隙失效。
             app.stage
                 .handle(Input::Foreground(Foreground::Maximized), now);
             now += Duration::from_secs(10);
         }
-        app.gaps = vec![taskbar::Gaps {
-            bounds: secondary.taskbar_bounds(),
-            left: -1200..-800,
-            right: (-300 - width)..-300,
-        }];
+        app.gaps = [primary, secondary]
+            .map(|d| {
+                let tray = d.rect.right - 300;
+                let width = (184. * d.scale) as i32 - loss;
+                taskbar::Gaps {
+                    bounds: d.taskbar_bounds(),
+                    left: d.rect.left..d.rect.left + 400,
+                    right: tray - width..tray,
+                }
+            })
+            .into();
         app.sync_taskbars(now);
         app.advance(0., now)?;
         app.draw(false, now)?;
-        if width == 276 {
-            check_widths(&app, &[(center, 252)])?;
+        let region = OwnedRegion::from_window(app.input_window.0);
+        if loss == 0 {
+            let pixels = check_widths(&app, &[(dock, 168), (timer, 252)])?;
+            assert!(!region.contains(drop, secondary));
+            if let Some(dir) = std::env::var_os("ISLAND_EXPORT_TASKBAR_FRAMES") {
+                crate::export_frames(dir.into(), vec![("detached", pixels)])?;
+            }
         } else {
             assert!(app.stage.taskbar_slot().is_none());
             assert_eq!(
                 app.stage.next_deadline(),
                 Some(now + Duration::from_secs(3))
             );
-            let region = OwnedRegion::from_window(app.input_window.0);
-            let input = Display {
-                work: app.window_bounds().1,
-                ..secondary
-            };
-            assert!(!region.contains(center, input));
+            assert!(!region.contains(dock, primary) && !region.contains(timer, secondary));
         }
     }
     Ok(())
@@ -512,14 +552,14 @@ fn unplug_falls_back_during_capture_updates_both_windows_pointer_and_fullscreen(
     // SAFETY: Query capture, region and screen bounds on the fixture's own UI thread.
     unsafe {
         assert_ne!(GetCapture(), app.input_window.0);
-        for (window, expected) in [
-            (&app.render_window, primary.rect),
-            (&app.input_window, primary.work),
-        ] {
-            let mut actual = RECT::default();
-            GetWindowRect(window.0, &mut actual)?;
-            assert_eq!(actual, expected);
-        }
+        let mut render = RECT::default();
+        GetWindowRect(app.render_window.0, &mut render)?;
+        assert_eq!(render, primary.rect);
+        let mut input = RECT::default();
+        GetWindowRect(app.input_window.0, &mut input)?;
+        assert_ne!(input, primary.work);
+        assert!(input.left >= primary.work.left && input.top >= primary.work.top);
+        assert!(input.right <= primary.work.right && input.bottom <= primary.work.bottom);
     }
     let _region = OwnedRegion::from_window(app.input_window.0);
     CURSOR.set(None);
@@ -716,5 +756,65 @@ fn top_bar_extends_input_region_to_monitor_top_and_leaves_bar_sides_passthrough(
     assert!(!region.contains(POINT { x: 200, y: 35 }, input));
     assert!(!region.contains(POINT { x: 100, y: 18 }, input));
     assert!(!region.contains(POINT { x: 1100, y: 18 }, input));
+    Ok(())
+}
+
+#[test]
+fn attached_monitors_report_primary_first_and_notify_subscribers_on_topology_messages()
+-> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let monitors = crate::attached_monitors();
+    assert!(!monitors.is_empty());
+    assert!(monitors[0].primary);
+    assert!(monitors.iter().skip(1).all(|m| !m.primary));
+    assert_eq!(
+        Desktop::monitor_for_id(monitors[0].id),
+        Some(primary_monitor())
+    );
+
+    let (tx, rx) = mailbox::channel(&app.monitor_point)?;
+    let start = Instant::now();
+    let initial = tx.display_generation();
+    let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = observed.clone();
+    let reader = tx.clone();
+    let sub = tx.subscribe_displays(move || {
+        seen.store(
+            reader.display_generation(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    });
+    // SAFETY: 向本夹具持有的渲染窗口投递非拓扑 ENVIRONMENT 通知（移动与常规系统设置广播）。
+    for unrelated in [WM_MOVE, WM_SETTINGCHANGE] {
+        unsafe {
+            PostMessageW(
+                Some(app.render_window.0),
+                ENVIRONMENT,
+                WPARAM(unrelated as usize),
+                LPARAM(0),
+            )?;
+        }
+    }
+    assert!(app.messages(&rx, start, &mut |_| {})?);
+    assert_eq!(tx.display_generation(), initial);
+    assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // SAFETY: 模拟 WM_DISPLAYCHANGE 触发的 ENVIRONMENT 通知。
+    unsafe {
+        PostMessageW(
+            Some(app.render_window.0),
+            ENVIRONMENT,
+            WPARAM(WM_DISPLAYCHANGE as usize),
+            LPARAM(0),
+        )?;
+    }
+    assert!(app.messages(&rx, start, &mut |_| {})?);
+    assert_eq!(tx.display_generation(), initial + 1);
+    assert_eq!(
+        observed.load(std::sync::atomic::Ordering::SeqCst),
+        initial + 1
+    );
+    drop(sub);
     Ok(())
 }

@@ -29,11 +29,11 @@ _Avoid_: 分组、图层
 _Avoid_: 主岛、刘海、底座
 
 **Detached Blob（脱离 Blob）**:
-用户把一个或多个 **Activity** 拖离 **Dock** 后停放在工作区任意位置的独立胶囊 **Blob**；可承载单个 Activity，也可由多个 Activity 在桌面任意位置无缝融合而成；拖近 Dock 或另一 Detached Blob 并在液桥相连时松手即无缝合体。
+用户把一个或多个 **Activity** 拖离 **Dock** 后停放在工作区或底部任务栏空隙内的独立胶囊 **Blob**。可与 Dock 或另一 Detached Blob 无缝合体。
 _Avoid_: 浮窗、悬浮球、小部件、子岛
 
 **Placement（停放位置）**:
-用户为某个 **Detached Blob** 选定并由宿主持久化的显示器、工作区内位置、可选吸附边及其内部有序 **Activity** 列表；插件不可读取或设置。
+用户为某个 **Detached Blob** 选定并由宿主持久化的显示器、工作区位置与吸附边或任务栏侧别，以及内部有序 **Activity** 列表；插件不可读取或设置。
 _Avoid_: 坐标、布局、窗口位置
 
 **Presentation（呈现）**:
@@ -63,7 +63,7 @@ _Avoid_: 模式、布局、尺寸
 _Avoid_: 标题栏、头部、把手
 
 **展开体（Expanded Blob）**:
-承载 **Expanded** 的 **Blob**，全局同一时刻最多一个。展开体从**锚点**内部生成，Dock 朝工作区内侧展开，Detached Blob 优先向下、放不下时向上展开。**Transient** 从胶囊原位展开。
+承载 **Expanded** 的 **Blob**，全局同一时刻最多一个。展开体从**锚点**内部生成，贴边和任务栏内的胶囊朝工作区内侧展开，自由停放的 Detached Blob 优先向下、放不下时向上展开。**Transient** 从胶囊原位展开。
 _Avoid_: 面板、弹窗、卡片、抽屉
 
 **迁移（Migration）**:
@@ -136,7 +136,10 @@ _Avoid_: 组件、控件、Widget、DOM
 _Avoid_: Mod、扩展、脚本、Widget
 
 **Header（头部）**:
-插件源码顶部的元数据注释块（id、名称、版本、默认**Settings**、**Channel** 声明），无需执行插件即可读取。
+插件源码顶部的元数据注释块（id、名称、版本、默认 **Settings**、**Channel** 和**快捷命令**声明），无需执行插件即可读取。
+
+**快捷命令（Command）**:
+用户可为其分配全局快捷键的功能。宿主为已发布的 **Activity** 自动提供展开或收起入口。插件仅在 **Header** 中声明自定义操作。绑定随功能保留，与具体呈现无关。
 
 **Settings（设置）**:
 插件在 **Header** 中显式声明类型、约束与默认值、用户在 `config.toml` 或 **NodeLane Island 插件与偏好** 中覆盖的非敏感配置项（敏感凭据归入宿主本机凭据库）。

@@ -65,10 +65,10 @@ impl Sample<'_> {
         let (x, y) = if msg == WM_MOUSEWHEEL {
             (screen.x, screen.y)
         } else {
-            (
-                screen.x - self.display.work.left,
-                screen.y - self.display.work.top,
-            )
+            let mut window = RECT::default();
+            // SAFETY: The probe targets this UI thread's live input HWND.
+            unsafe { GetWindowRect(self.input, &mut window)? };
+            (screen.x - window.left, screen.y - window.top)
         };
         let packed = (u32::from(y as u16) << 16) | u32::from(x as u16);
         // SAFETY: Messages carry only scalar coordinates; they target our hidden

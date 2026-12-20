@@ -243,7 +243,7 @@
 ---@class IslandCanvasOptions: IslandViewOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同一画布直接换图，不中断循环滚动。
 ---@field scroll? { axis: "x"|"y", period_ms: integer } # 宿主 0.2.0 起。每 500–60000 ms 向右或向下滚过一幅。预览和降低动态效果时静止。
----@field on_hover? fun(x: number?, y: number?) # 开发版。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景不支持。
+---@field on_hover? fun(x: number?, y: number?) # 宿主 0.4.9 起。命中画布时按帧合并回传归一化坐标 0..1，移出或失活传 nil。全幅背景不支持。
 
 ---@class IslandSeriesOptions: IslandColorOptions
 ---@field transition? "none" # 宿主 0.4.0 起。同类采样图直接更新读数和波形进度，不逐点形变或淡换。
@@ -372,6 +372,9 @@
 ---@field state table # Read-only. Use set to shallow-merge a patch and reevaluate the View.
 ---@field set fun(self: IslandActivity, patch: table)
 ---@field finish fun(self: IslandActivity)
+
+---@class IslandCommandContext
+---@field expand fun(self: IslandCommandContext, activity: IslandActivity) # 仅在本次回调中可调用一次，请求展开本插件正在发布的 Activity。
 
 ---@class IslandAlertPatch
 ---@field channel? string # Defaults to "alert".
@@ -666,9 +669,19 @@ function island.open_settings() end
 ---@param callback IslandPreviewCallback
 function island.preview(callback) end
 
+---宿主自动为正在发布的活动提供展开或收起入口。使用稳定的 id 保留用户绑定。
 ---@param spec IslandActivitySpec
 ---@return IslandActivity
 function island.activity(spec) end
+
+---在入口初始化期间一次注册 Header 中的全部自定义操作。切换活动无需注册。
+---@param callbacks table<string, fun(ctx: IslandCommandContext)>
+function island.commands(callbacks) end
+
+---查询本插件声明的命令；无法据此判断 Windows 是否注册成功。
+---@param id string
+---@return string? # 已启用的配置组合键；未设置或已停用时返回 nil。
+function island.command_hotkey(id) end
 
 ---@param spec IslandAlertSpec
 ---@return IslandAlert

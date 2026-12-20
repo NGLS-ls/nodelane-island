@@ -5,6 +5,7 @@ use super::{
     navigation::{Detail, Leave},
     preview::Previews,
     service::Images,
+    shortcuts::Shortcuts,
     ui::*,
 };
 use gpui::{prelude::*, *};
@@ -27,15 +28,17 @@ pub(super) enum Page {
     Channels,
     Plugins,
     Environment,
+    Shortcuts,
     About,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 5] = [
+    const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::Overview, "总览与停靠", "\u{e80f}"),
         (Self::Channels, "打扰与渠道", "\u{ea8f}"),
         (Self::Plugins, "插件", "\u{eca5}"),
         (Self::Environment, "岛与环境", "\u{e713}"),
+        (Self::Shortcuts, "快捷键", "\u{e765}"),
         (Self::About, "关于", "\u{e946}"),
     ];
 }
@@ -69,12 +72,13 @@ pub(super) struct Panel {
     pub submitted: HashSet<u64>,
     tracking_channels: bool,
     tracking_icons: bool,
-    pub error: Option<String>,
+    pub error: Option<Arc<str>>,
     pub install_error: Option<(String, String)>,
     pub store_request: Option<(u64, Action)>,
     update_serial: u64,
     install_serial: u64,
     pub market: Market,
+    pub shortcuts: Shortcuts,
     pub picking: bool,
     message: Option<(String, Task<()>)>,
     #[cfg(test)]
@@ -117,7 +121,7 @@ impl Panel {
                 p.watch_icons(Vec::new(), cx);
                 p.previews.begin(w);
                 if let Err(e) = p.previews.finish(&p.service, w) {
-                    p.error = Some(e.to_string());
+                    p.error = Some(e.to_string().into());
                 }
             }
             cx.notify();
@@ -157,6 +161,7 @@ impl Panel {
             update_serial: 0,
             install_serial: 0,
             market: Market::new(window, cx),
+            shortcuts: Shortcuts::new(window, cx),
             picking: false,
             message: None,
             #[cfg(test)]
@@ -263,7 +268,7 @@ impl Panel {
             .service
             .send(command)
             .map_err(|error| {
-                self.error = Some(error.to_string());
+                self.error = Some(error.to_string().into());
                 cx.notify();
             })
             .ok()?;
@@ -355,7 +360,7 @@ impl Panel {
                             None => p.error = Some("无法读取应用文件名".into()),
                         }
                     }
-                    (_, Err(error)) => p.error = Some(error),
+                    (_, Err(error)) => p.error = Some(error.into()),
                     _ => {}
                 }
                 cx.notify();
@@ -436,7 +441,12 @@ impl Panel {
                     .is_none_or(|e| !Arc::ptr_eq(e, error))
             });
             if let Some(error) = failure {
-                self.error = Some(error.to_string());
+                self.error = Some(error.clone());
+            } else if next.error.is_none()
+                && let Some(old) = &self.snapshot.error
+            {
+                // 重试成功时只撤下宿主已清除的那条回执，保留后来出现的本地错误。
+                self.error.take_if(|shown| Arc::ptr_eq(shown, old));
             }
             // 序号只确认转交。商店另有消息泵，必须同时等到它发布空闲快照。
             let delivered = self
@@ -447,7 +457,7 @@ impl Panel {
                 && self.page != Page::Plugins
                 && let Some(e) = &next.store.error
             {
-                self.error = Some(e.clone());
+                self.error = Some(e.as_str().into());
             }
             let replaced = self
                 .snapshot
@@ -486,6 +496,7 @@ impl Panel {
                 self.market.reset_search(w, cx);
             }
             self.snapshot = Arc::new(next);
+            self.receive_hotkey(w, cx);
             // 安装期间重开窗口也停在「关于」，避免宿主退出时丢失新草稿。
             if self.installing() {
                 self.page = Page::About;
@@ -763,6 +774,7 @@ impl Panel {
             Page::Plugins if self.detail.is_some() => self.installed_detail(width, w, cx),
             Page::Plugins => self.plugins(width, cx),
             Page::Environment => self.environment(w, cx),
+            Page::Shortcuts => self.shortcuts_page(cx),
             Page::About => self.about(width, cx),
         }
     }
@@ -843,7 +855,7 @@ impl Render for Panel {
         }
         self.fields.finish(w, cx);
         if let Err(e) = self.previews.finish(&self.service, w) {
-            self.error = Some(e.to_string());
+            self.error = Some(e.to_string().into());
         }
         let mut notification = if let Some((id, label)) = &self.snapshot.undo {
             Some(

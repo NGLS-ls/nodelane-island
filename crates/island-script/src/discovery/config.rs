@@ -7,6 +7,7 @@ use island_core::{
     DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
     activity::{ChannelPolicy, HOST_ALERT_CHANNEL, InterruptionLevel, Residency},
     arbiter::ChannelOverride,
+    hotkey::Bindings,
     prefs::{ChannelMeta, SettingValue, SettingValues, SettingsSchema, ValidationError},
     stage::{HidePolicy, ReducedMotionPolicy},
 };
@@ -28,7 +29,7 @@ pub(super) struct Config {
     pub avoid_close_buttons: Option<bool>,
     #[serde(default)]
     pub expand_on_hover: bool,
-    #[serde(default, with = "MonitorSelection")]
+    #[serde(default, deserialize_with = "monitor_policy")]
     pub monitor_policy: MonitorPolicy,
     #[serde(default, deserialize_with = "dock_position")]
     pub dock_position: DockPosition,
@@ -55,8 +56,8 @@ pub(super) struct Config {
     notification_sources: Option<Item>,
     #[serde(skip)]
     local_plugins: Option<Item>,
-    hotkey_enabled: Option<Spanned<Value>>,
-    hotkey: Option<Spanned<Value>>,
+    #[serde(skip)]
+    shortcuts: Option<Spanned<Value>>,
     #[serde(skip)]
     plugins: Option<Item>,
     #[serde(skip)]
@@ -76,12 +77,28 @@ fn allowlist<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Arc<[String]>
     Ok(names.into())
 }
 
-#[derive(Deserialize)]
-#[serde(remote = "MonitorPolicy", rename_all = "lowercase")]
-enum MonitorSelection {
-    Primary,
-    Cursor,
-    Foreground,
+pub fn monitor_policy_to_toml(policy: MonitorPolicy) -> Value {
+    match policy {
+        MonitorPolicy::Primary => "primary".into(),
+        MonitorPolicy::Cursor => "cursor".into(),
+        MonitorPolicy::Foreground => "foreground".into(),
+        MonitorPolicy::Monitor(id) => format!("monitor:{id:08x}").into(),
+    }
+}
+
+fn monitor_policy<'de, D: serde::Deserializer<'de>>(input: D) -> Result<MonitorPolicy, D::Error> {
+    let value = String::deserialize(input)?;
+    match value.as_str() {
+        "primary" => Ok(MonitorPolicy::Primary),
+        "cursor" => Ok(MonitorPolicy::Cursor),
+        "foreground" => Ok(MonitorPolicy::Foreground),
+        _ => value
+            .strip_prefix("monitor:")
+            .filter(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(MonitorPolicy::Monitor)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid monitor_policy: {value}"))),
+    }
 }
 
 // 固定位置在读取与写回时共用拼写，自定义位置单独校验沿边万分比。
@@ -153,32 +170,51 @@ struct PluginConfig {
     channels: BTreeMap<String, UserChannel>,
 }
 
+/// 偏好窗口提交前按文件和待写覆盖共同复核，不能用上一次扫描结果覆盖用户刚编辑的键。
+pub fn bindings_from_overrides(table: &Table) -> Result<Bindings, String> {
+    bindings(table.get("shortcuts"))
+}
+
+fn bindings(field: Option<&Value>) -> Result<Bindings, String> {
+    let mut bindings = Bindings::new();
+    let Some(field) = field else {
+        return Ok(bindings);
+    };
+    let invalid = |reason| format!("shortcuts: {reason}");
+    let items = field.as_table().ok_or_else(|| invalid("应为命令表"))?;
+    let mut used = std::collections::BTreeSet::new();
+    for (id, value) in items {
+        if id.is_empty() || id.contains(char::is_control) {
+            return Err(invalid("命令标识无效"));
+        }
+        let (text, enabled) = match value {
+            Value::String(text) => (text.as_str(), true),
+            Value::Table(t) if t.len() == 2 => (
+                t.get("binding")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("缺少 binding"))?,
+                t.get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("缺少 enabled"))?,
+            ),
+            _ => return Err(invalid("请填写组合键或包含 binding 和 enabled 的表")),
+        };
+        let binding = text.parse().map_err(|_| invalid("组合键无效"))?;
+        if !used.insert(binding) {
+            return Err(invalid("同一组合键只能分配给一个命令"));
+        }
+        bindings.insert(id.as_str().into(), HotkeyConfig { binding, enabled });
+    }
+    Ok(bindings)
+}
+
 impl Config {
-    pub(super) fn hotkey(&self) -> Result<HotkeyConfig, ReadError> {
-        let mut config = HotkeyConfig::default();
-        let line = |field: &Spanned<Value>| line_at(&self.source, 1, field.span().start);
-        if let Some(field) = &self.hotkey_enabled {
-            let value = field.get_ref();
-            config.enabled = value.as_bool().ok_or_else(|| {
-                ReadError::at(
-                    line(field),
-                    format!("hotkey_enabled expects a boolean, got {}", value.type_str()),
-                )
-            })?;
-        }
-        if let Some(field) = &self.hotkey {
-            let value = field.get_ref();
-            let text = value.as_str().ok_or_else(|| {
-                ReadError::at(
-                    line(field),
-                    format!("hotkey expects a string, got {}", value.type_str()),
-                )
-            })?;
-            config.binding = text.parse().map_err(|error| {
-                ReadError::at(line(field), format!("invalid hotkey {text:?}: {error}"))
-            })?;
-        }
-        Ok(config)
+    pub(super) fn hotkey(&self) -> Result<Bindings, ReadError> {
+        let field = self.shortcuts.as_ref();
+        bindings(field.map(Spanned::get_ref)).map_err(|reason| {
+            let start = field.map_or(0, |v| v.span().start);
+            ReadError::at(line_at(&self.source, 1, start), reason)
+        })
     }
 
     pub(super) fn read(path: &Path, pending: Option<String>) -> Result<Self, ReadError> {
@@ -197,6 +233,20 @@ impl Config {
             )
         })?;
         let mut globals = doc.into_table();
+        // toml_edit 把整张表转成内联值时会清除子表跨度，先取原区段再解码。
+        let shortcuts = globals
+            .remove("shortcuts")
+            .map(|item| {
+                let span = item.span().unwrap_or_default();
+                decode(item).map(|value| Spanned::new(span, value))
+            })
+            .transpose()
+            .map_err(|e| {
+                ReadError::at(
+                    line_at(&source, 1, e.span().map_or(0, |r| r.start)),
+                    e.message(),
+                )
+            })?;
         let notification_sources = globals.remove("notification_sources");
         let local_plugins = globals.remove("local_plugins");
         let plugins = globals.remove("plugins");
@@ -215,6 +265,7 @@ impl Config {
             )
         })?;
         config.plugins = plugins;
+        config.shortcuts = shortcuts;
         config.notification_sources = notification_sources;
         config.local_plugins = local_plugins;
         config.source = source;

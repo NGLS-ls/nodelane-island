@@ -3,8 +3,13 @@ use super::{
     read_file, render_config, setting_override, settings, update_config, utf8, values,
 };
 use anyhow::{Context, Result, ensure};
-use island_core::prefs::window::SecretSlot;
-use island_script::{Credentials, PluginRouter, PreferenceDraft, setting_from_toml};
+use island_core::{
+    hotkey::{Bindings, HOST_COMMANDS},
+    prefs::window::SecretSlot,
+};
+use island_script::{
+    Credentials, PluginRouter, PreferenceDraft, bindings_from_overrides, setting_from_toml,
+};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -28,6 +33,7 @@ enum Command {
         Option<ConfigEdit>,
         Sender<Result<Option<Value>>>,
     ),
+    Shortcuts(Vec<ConfigEdit>, Bindings, Sender<Result<Bindings>>),
     #[cfg(test)]
     Settings(String, Sender<Result<Table>>),
     Secret {
@@ -132,6 +138,16 @@ impl ConfigWriter {
             value: original,
         };
         self.edit(vec![edit], Some(expected)).map(drop)
+    }
+
+    pub(crate) fn save_shortcuts(
+        &self,
+        edits: Vec<ConfigEdit>,
+        original: Bindings,
+    ) -> Result<Bindings> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Shortcuts(edits, original, tx))?;
+        rx.recv().context("preferences writer stopped")?
     }
 
     /// Validate against the latest file plus pending edits, accept and return this key's
@@ -285,6 +301,41 @@ impl fmt::Display for TransactionError {
 }
 
 impl std::error::Error for TransactionError {}
+
+// 改绑不是连续输入。交接系统注册前直接原子写盘，避免延迟重放已失效的转让。
+fn save_shortcuts(
+    path: &Path,
+    router: &PluginRouter,
+    edits: &[ConfigEdit],
+    original: Bindings,
+) -> Result<Bindings> {
+    let mut saved = None;
+    update_config(path, |table| {
+        // 外部保存触发重读时，重新核对整张绑定表。
+        ensure!(
+            bindings_from_overrides(table).map_err(anyhow::Error::msg)? == original,
+            "快捷键已变更，请重新确认"
+        );
+        apply_batch(table, edits)?;
+        let bindings = bindings_from_overrides(table).map_err(anyhow::Error::msg)?;
+        // 静态操作可离线设置；活动须仍在发布。清除失效项不要求命令存在。
+        for edit in edits {
+            if let [section, key] = edit.keys.as_slice()
+                && section == "shortcuts"
+                && edit.value.is_some()
+                && !HOST_COMMANDS.iter().any(|(id, _)| id == key)
+            {
+                ensure!(
+                    router.has_command(key),
+                    "命令已移除或活动暂未发布，请重新选择"
+                );
+            }
+        }
+        saved = Some(bindings);
+        Ok(())
+    })?;
+    Ok(saved.expect("写入成功前已复验快捷键"))
+}
 
 struct Transaction {
     edits: Vec<ConfigEdit>,
@@ -1043,6 +1094,9 @@ fn run(
                     accepted();
                 }
                 let _ = reply.send(result);
+            }
+            Some(Command::Shortcuts(edits, original, reply)) => {
+                let _ = reply.send(save_shortcuts(path, router, &edits, original));
             }
             Some(Command::Overrides(reply)) => {
                 let _ = reply.send(pending.overrides(path, validate));

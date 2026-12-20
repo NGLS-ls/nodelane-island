@@ -3,7 +3,7 @@ use island_core::arbiter::PluginPolicy;
 use std::sync::Arc;
 
 #[test]
-fn invalid_startup_toml_supplies_default_shortcut_and_monitor_until_repair() {
+fn invalid_startup_toml_leaves_keys_free_and_uses_default_monitor_until_repair() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -17,12 +17,16 @@ fn invalid_startup_toml_supplies_default_shortcut_and_monitor_until_repair() {
     fs::write(&file, "unfinished = [").unwrap();
     let rt = Runtime::open(&root.0);
     rt.until(|i| matches!(i, Input::MonitorPolicy(MonitorPolicy::Cursor)));
-    rt.until(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()));
-    fs::write(&file, "hotkey = 'Alt+F7'\nmonitor_policy = 'primary'").unwrap();
+    rt.until(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()));
+    fs::write(
+        &file,
+        "monitor_policy = 'primary'\n[shortcuts]\n'host.pause'='Alt+F7'",
+    )
+    .unwrap();
     rt.until(|i| matches!(i, Input::MonitorPolicy(MonitorPolicy::Primary)));
     let repaired = rt.until(|i| upsert(i, "p", 8));
-    assert!(repaired.iter().any(|i| matches!(i, Input::Hotkey(c)
-        if c.enabled && c.binding == "Alt+F7".parse().unwrap())));
+    assert!(repaired.iter().any(|i| matches!(i, Input::Hotkeys(c)
+        if c[PAUSE].enabled && c[PAUSE].binding == "Alt+F7".parse().unwrap())));
 }
 
 #[test]
@@ -36,7 +40,7 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
     let write = |fields, priority| {
         fs::write(&file, format!("{fields}\n[plugins.p]\npriority={priority}")).unwrap();
     };
-    write("hotkey='oops'", 11);
+    write("[shortcuts]\n'host.pause'='oops'", 11);
     let rt = Runtime::open(&root.0);
     let warning = |marker: &str, line| {
         let error = rt.routes.diagnostics().globals.hotkey_error.unwrap();
@@ -45,7 +49,7 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
         assert!(error.reason.contains(marker), "{error:?}");
     };
     let initial = rt.until(|i| upsert(i, "p", 8));
-    warning("oops", 1);
+    warning("组合键无效", 1);
     let configured = |i: &Input, priority| {
         matches!(i, Input::Configure(id, policy)
         if id.as_ref() == "p" && policy.priority == Some(priority))
@@ -54,20 +58,25 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
     assert!(
         initial
             .iter()
-            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+            .any(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()))
     );
     let handle = rt.routes.generation("p").unwrap().handle;
 
-    write("hotkey='Ctrl+Alt+Space'", 12);
+    write("[shortcuts]\n'host.pause'='Ctrl+Alt+Space'", 12);
     let valid = rt.until(|i| configured(i, 12));
-    assert!(valid.iter().any(|i| matches!(i, Input::Hotkey(c)
-        if c.enabled && c.binding == "Ctrl+Alt+Space".parse().unwrap())));
+    assert!(valid.iter().any(|i| matches!(i, Input::Hotkeys(c)
+        if c[PAUSE].enabled && c[PAUSE].binding == "Ctrl+Alt+Space".parse().unwrap())));
     for (bad, marker, line, priority) in [
-        ("hotkey_enabled=false\nhotkey='Win+L'", "Win+L", 2, 13),
-        ("hotkey=123", "hotkey expects a string", 1, 14),
         (
-            "hotkey_enabled='invalid'\nhotkey='Ctrl+F9'",
-            "hotkey_enabled",
+            "\n[shortcuts]\n'host.pause'={binding='Win+L',enabled=false}",
+            "组合键无效",
+            2,
+            13,
+        ),
+        ("shortcuts=123", "应为命令表", 1, 14),
+        (
+            "[shortcuts]\n'host.pause'={binding='Ctrl+F9',enabled='invalid'}",
+            "enabled",
             1,
             15,
         ),
@@ -78,7 +87,7 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
         assert!(
             !inputs
                 .iter()
-                .any(|i| matches!(i, Input::Hotkey(_) | Input::Reload(_)))
+                .any(|i| matches!(i, Input::Hotkeys(_) | Input::Reload(_)))
         );
         assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
     }
@@ -91,7 +100,7 @@ fn invalid_hotkeys_report_the_field_and_leave_other_settings_and_plugins_live() 
     assert!(
         restored
             .iter()
-            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+            .any(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()))
     );
 }
 
@@ -133,7 +142,7 @@ fn dock_preferences_survive_unrelated_edits_until_reset() {
 }
 
 #[test]
-fn shortcut_edits_keep_the_binding_while_disabled_and_each_key_reverts_independently() {
+fn shortcut_edits_keep_the_binding_while_disabled_and_clear_it_on_removal() {
     let _session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let root = Temp::new();
     let config = root.0.join("config");
@@ -148,7 +157,7 @@ fn shortcut_edits_keep_the_binding_while_disabled_and_each_key_reverts_independe
     assert!(
         initial
             .iter()
-            .any(|i| matches!(i, Input::Hotkey(c) if *c == HotkeyConfig::default()))
+            .any(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()))
     );
     let handle = rt.routes.generation("p").unwrap().handle;
     let file = config.join("config.toml");
@@ -157,17 +166,20 @@ fn shortcut_edits_keep_the_binding_while_disabled_and_each_key_reverts_independe
             enabled,
             binding: binding.parse().unwrap(),
         };
-        rt.until(|i| matches!(i, Input::Hotkey(c) if *c == config));
+        rt.until(|i| matches!(i, Input::Hotkeys(c) if c[PAUSE] == config));
         assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
     };
-    fs::write(&file, "hotkey = 'Ctrl + Shift + F8'").unwrap();
+    fs::write(&file, "[shortcuts]\n'host.pause'='Ctrl + Shift + F8'").unwrap();
     check(true, "Ctrl+Shift+F8");
-    fs::write(&file, "hotkey_enabled = false\nhotkey = 'Ctrl+Shift+F8'").unwrap();
+    fs::write(
+        &file,
+        "[shortcuts]\n'host.pause'={binding='Ctrl+Shift+F8',enabled=false}",
+    )
+    .unwrap();
     check(false, "Ctrl+Shift+F8");
-    fs::write(&file, "hotkey_enabled = false").unwrap();
-    check(false, "Win+Alt+I");
-    fs::remove_file(file).unwrap();
-    check(true, "Win+Alt+I");
+    fs::write(&file, "hotkey_enabled=true\nhotkey='Ctrl+Shift+F8'").unwrap();
+    rt.until(|i| matches!(i, Input::Hotkeys(c) if c.is_empty()));
+    assert_eq!(rt.routes.generation("p").unwrap().handle, handle);
 }
 
 #[test]
@@ -184,20 +196,23 @@ fn only_config_saves_and_reload_all_retry_an_unchanged_shortcut() {
         rt.until(|i| matches!(i, Input::Configure(..)))
             .into_iter()
             .filter_map(|i| match i {
-                Input::Hotkey(c) => Some(c),
+                Input::Hotkeys(c) => Some(c),
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(requests(), [HotkeyConfig::default()]);
+    assert_eq!(requests(), [island_core::hotkey::Bindings::new()]);
     let file = config.join("config.toml");
-    let save = || fs::write(&file, "hotkey = 'Ctrl+Alt+Space'").unwrap();
-    let replacement = HotkeyConfig {
-        enabled: true,
-        binding: "Ctrl+Alt+Space".parse().unwrap(),
-    };
+    let save = || fs::write(&file, "[shortcuts]\n'host.pause'='Ctrl+Alt+Space'").unwrap();
+    let replacement = [island_core::hotkey::Bindings::from([(
+        PAUSE.into(),
+        HotkeyConfig {
+            enabled: true,
+            binding: "Ctrl+Alt+Space".parse().unwrap(),
+        },
+    )])];
     save();
-    assert_eq!(requests(), [replacement]);
+    assert_eq!(requests(), replacement);
 
     supervisor.reload_plugin("p");
     assert!(requests().is_empty());
@@ -206,11 +221,11 @@ fn only_config_saves_and_reload_all_retry_an_unchanged_shortcut() {
 
     // 首次改绑可能冲突，原样保存和重载全部都应再次请求同一组合键。
     save();
-    assert_eq!(requests(), [replacement]);
+    assert_eq!(requests(), replacement);
     supervisor.reload_all();
-    assert_eq!(requests(), [replacement]);
+    assert_eq!(requests(), replacement);
 
-    fs::write(&file, "hotkey = 'Ctrl+F12'").unwrap();
+    fs::write(&file, "[shortcuts]\n'host.pause'='Ctrl+F12'").unwrap();
     assert!(requests().is_empty());
     supervisor.reload_all();
     assert!(requests().is_empty());
@@ -324,7 +339,7 @@ fn pending_channel_edits_survive_reload_until_the_writer_releases_them() {
 
     // 写入器落盘后退出覆盖；后续修改以文件为准，不再叠加会话内的旧菜单选择。
     *pending.lock().unwrap() = None;
-    fs::write(&file, format!("hotkey_enabled = false\n{both}")).unwrap();
+    fs::write(&file, format!("auto_hide_dock = true\n{both}")).unwrap();
     check(&configured());
     fs::write(
         &file,

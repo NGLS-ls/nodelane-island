@@ -84,7 +84,11 @@ pub(super) fn drive<T: Send + 'static>(
 fn keypress(prefs: &Preferences, key: &'static str) {
     drive(prefs, move |_, w, cx| {
         w.defer(cx, move |w, cx| {
-            let keystroke = Keystroke::parse(key).unwrap();
+            // 从键位生成当前布局实际投递的事件，Shift+数字对应的符号随布局变化。
+            let mapped = cx
+                .keyboard_mapper()
+                .map_key_equivalent(Keystroke::parse(key).unwrap(), true);
+            let keystroke = mapped.inner().clone();
             w.dispatch_keystroke(keystroke.clone(), cx);
             w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
         });
@@ -327,8 +331,10 @@ fn pages() {
         cx.notify();
     });
     settle(&prefs);
-    assert!(rx.try_iter().any(|c| matches!(c, Command::VisibleChannels(ids) if ids.iter().any(|id| &*id.plugin=="calendar"))));
-    let channel = island_core::activity::ChannelId::new("timer", "end");
+    assert!(rx.try_iter().any(
+        |c| matches!(c, Command::VisibleChannels(ids) if ids.iter().any(|id| &*id.plugin=="timer"))
+    ));
+    let channel = island_core::activity::ChannelId::new("calendar", "end");
     prefs.open(Target::Channel(channel.clone())).unwrap();
     settle(&prefs);
     assert_eq!(
@@ -621,12 +627,12 @@ fn plugin_submenu() {
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
-        .is_some_and(|d| !d.diagnostics && &*d.id == "timer")));
+        .is_some_and(|d| !d.diagnostics && &*d.id == "calendar")));
     drive(&prefs, |_, w, _| w.resize(layout::MIN));
     prefs.open(Target::Diagnostic("extra-9".into())).unwrap();
     shot(&prefs, "plugin-submenu-scrolled");
     assert!(drive(&prefs, |p, _, _| p.plugin_scroll.offset().y < px(0.)));
-    click(&prefs, 28., 360.);
+    click(&prefs, 28., 316.);
     assert!(drive(&prefs, |p, _, _| p
         .detail
         .as_ref()
@@ -635,7 +641,7 @@ fn plugin_submenu() {
     assert!(drive(&prefs, |p, _, _| p.detail.is_none()
         && p.page == super::panel::Page::Plugins));
     // 同名卡片在右侧屏外，返回后应能从原菜单项继续用键盘切换。
-    click(&prefs, 28., 360.);
+    click(&prefs, 28., 316.);
     keypress(&prefs, "escape");
     keypress(&prefs, "shift-tab");
     keypress(&prefs, "enter");
@@ -1258,6 +1264,207 @@ fn slow_plugin() {
 }
 
 #[test]
+#[ignore = "私有桌面检查录制序号、移焦、切页和筛选"]
+fn shortcut_capture_and_filters() {
+    let (prefs, rx) = window(Target::Home);
+    click(&prefs, 80., 392.);
+    let recording = || drive(&prefs, |p, _, _| p.shortcuts.capture.as_ref().map(|r| r.1));
+    click(&prefs, 970., 281.);
+    let previous = recording().unwrap();
+    keypress(&prefs, "tab");
+    assert_eq!(recording(), None);
+    click(&prefs, 970., 281.);
+    click(&prefs, 80., 348.);
+    assert_eq!(recording(), None);
+    click(&prefs, 80., 392.);
+    click(&prefs, 970., 281.);
+    let current = recording().unwrap();
+    let captured = |serial| {
+        drive(&prefs, move |p, w, cx| {
+            // 确认框截图和随后的搜索点击都需要稳定布局，跳过淡入淡出。
+            let env = &mut Arc::make_mut(&mut p.snapshot).environment;
+            env.reduced_motion = island_core::ReducedMotionPolicy::Reduced;
+            env.captured_hotkey = Some((serial, "Ctrl+Alt+M".parse().unwrap()));
+            p.receive_hotkey(w, cx);
+        })
+    };
+    captured(previous);
+    assert_eq!(recording(), Some(current));
+    captured(current);
+    shot(&prefs, "shortcut-conflict");
+    assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    keypress(&prefs, "enter");
+    assert!(!drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+    assert_eq!(recording(), None);
+    assert!(rx.try_recv().is_err());
+
+    click(&prefs, 330., 123.);
+    type_input(&prefs, "播放");
+    click(&prefs, 915., 124.);
+    shot(&prefs, "shortcut-assigned");
+    click(&prefs, 968., 281.);
+    keypress(&prefs, "ctrl-alt-n");
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Hotkey { target: (key, _), .. }) if &*key == "music.next@test"));
+    settle(&prefs);
+    drive(&prefs, |p, _, cx| {
+        let rows = &mut Arc::make_mut(&mut p.snapshot).environment.shortcuts;
+        let s = Arc::make_mut(rows)
+            .iter_mut()
+            .find(|s| &*s.key == "music.next@test")
+            .unwrap();
+        s.error =
+            Some("Ctrl+Alt+F 无法注册，可能已被系统或其他应用占用。保留原快捷键 Ctrl+Alt+N".into());
+        cx.notify();
+    });
+    click(&prefs, 1025., 124.);
+    shot(&prefs, "shortcut-problems");
+    click(&prefs, 968., 220.);
+    keypress(&prefs, "ctrl-shift-9");
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Hotkey { target: (key, _), next: Some(c), .. })
+            if &*key == "music.next@test" && c.binding == "Ctrl+Shift+9".parse().unwrap()));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查外部改绑后旧菜单和录制失效"]
+fn shortcut_external_change_invalidates_menu_and_recording() {
+    let (prefs, rx) = window(Target::Home);
+    click(&prefs, 80., 392.);
+    let external = |key: &'static str| {
+        drive(&prefs, move |p, w, cx| {
+            let rows = &mut Arc::make_mut(&mut p.snapshot).environment.shortcuts;
+            let row = &mut Arc::make_mut(rows)[0];
+            let binding = key.parse().unwrap();
+            row.active = Some(binding);
+            row.binding = Some(island_core::HotkeyConfig {
+                binding,
+                enabled: true,
+            });
+            p.receive_hotkey(w, cx);
+            cx.notify();
+        });
+        settle(&prefs);
+    };
+    external("Ctrl+Alt+P");
+    click(&prefs, 1036., 221.);
+    external("Ctrl+Alt+A");
+    keypress(&prefs, "down");
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(drive(&prefs, |p, _, _| p.error.is_some()));
+    assert!(rx.try_recv().is_err());
+    // 过期提示在列表上方占一行。用户重新选择有效行后自动撤下。
+    click(
+        &prefs,
+        970.,
+        221. + f32::from(control::BAR_MIN_HEIGHT + space::SECTION),
+    );
+    assert!(drive(&prefs, |p, _, _| p.shortcuts.capture.is_some()
+        && p.error.is_none()));
+    external("Ctrl+Alt+B");
+    assert!(drive(&prefs, |p, _, _| p.shortcuts.capture.is_none()));
+    assert!(rx.try_recv().is_err());
+
+    // 窗口先用旧值提交，宿主拒绝后返回实际绑定。重新提交成功才撤下对应的失败提示。
+    let retry = || {
+        receipt(&prefs, |p, cx| {
+            p.post(
+                Command::Hotkey {
+                    target: p.snapshot.environment.shortcuts[0].selection(),
+                    next: None,
+                    replace: None,
+                },
+                cx,
+            )
+        })
+    };
+    retry();
+    assert!(drive(&prefs, |p, _, _| p.error.as_deref()
+        == Some("快捷键已变更，请重试")));
+    retry();
+    assert!(drive(&prefs, |p, _, _| p.error.is_none()
+        && p.snapshot.environment.shortcuts[0].binding.is_none()));
+    prefs.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "私有桌面检查快捷键冲突、反查和插件详情"]
+fn shortcut_commands() {
+    let (prefs, rx) = window(Target::Home);
+    click(&prefs, 80., 392.);
+    idle(&prefs);
+    click(&prefs, 970., 221.);
+    keypress(&prefs, "escape");
+    for accept in [false, true] {
+        // Esc 和取消冲突都应回到刚才那一行，Enter 可直接重新录制。
+        keypress(&prefs, "enter");
+        keypress(&prefs, "ctrl-alt-m");
+        assert!(drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        if accept {
+            keypress(&prefs, "tab");
+        }
+        keypress(&prefs, "enter");
+        assert!(!drive(&prefs, |_, w, cx| w.has_active_dialog(cx)));
+        if !accept {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Hotkey { target: (key, None), next, replace: Some((other, previous)) })
+        if &*key == "host.preferences" && &*other == "music.activity@test/live"
+            && previous.is_some_and(|c| c.enabled && Some(c) == next)));
+
+    click(&prefs, 495., 124.);
+    keypress(&prefs, "ctrl-alt-m");
+    shot(&prefs, "shortcut-search");
+    assert!(rx.try_recv().is_err());
+    click(&prefs, 1036., 221.);
+    shot(&prefs, "shortcut-menu");
+    keypress(&prefs, "down");
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Command::Hotkey { target: (key, _), next: Some(value), .. }) if &*key == "host.preferences" && !value.enabled));
+    drive(&prefs, |p, w, cx| {
+        w.resize(layout::MIN);
+        p.colors = Colors::new(true, None);
+        p.colors.apply(cx);
+        cx.notify();
+    });
+    shot(&prefs, "shortcuts-compact-dark");
+    // 窄窗下从同一个行尾菜单重新启用，再清除，核对宿主收到的旧值和新值。
+    for enable in [true, false] {
+        click(&prefs, 627., 253.);
+        keypress(&prefs, "down");
+        keypress(&prefs, "down");
+        if !enable {
+            keypress(&prefs, "down");
+        }
+        keypress(&prefs, "enter");
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Command::Hotkey { target: (key, Some(old)), next, replace: None })
+                if &*key == "host.preferences" && old.enabled != enable
+                    && next == enable.then_some(island_core::HotkeyConfig { enabled: true, ..old })));
+    }
+    prefs.open(Target::Settings("music".into())).unwrap();
+    settle(&prefs);
+    drive(&prefs, |p, _, cx| {
+        p.scroll.set_offset(point(px(0.), px(-10000.)));
+        cx.notify();
+    });
+    shot(&prefs, "shortcut-detail");
+    click(&prefs, 594., 261.);
+    assert_eq!(
+        drive(&prefs, |p, _, _| p.page),
+        super::panel::Page::Shortcuts
+    );
+    shot(&prefs, "shortcuts-all-compact-dark");
+    prefs.shutdown().unwrap();
+}
+
+#[test]
 #[ignore = "私有桌面检查环境配置及快捷键录制"]
 fn environment() {
     use super::panel::Page;
@@ -1268,6 +1475,52 @@ fn environment() {
     let (prefs, rx) = window(Target::Home);
     let next = || rx.recv_timeout(Duration::from_secs(2));
     click(&prefs, 80., 348.);
+    click(&prefs, 950., 143.);
+    thread::sleep(Duration::from_millis(200));
+    shot(&prefs, "environment-monitor-open");
+    for _ in 0..3 {
+        keypress(&prefs, "down");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Monitor(
+            0x1111_1111
+        )))
+    ));
+    shot(&prefs, "environment-monitor-primary");
+    click(&prefs, 950., 143.);
+    keypress(&prefs, "down");
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Monitor(
+            0x2222_2222
+        )))
+    ));
+    shot(&prefs, "environment-monitor");
+    let full_monitors = drive(&prefs, |p, _, cx| {
+        let env = &mut Arc::make_mut(&mut p.snapshot).environment;
+        let saved = env.monitors.clone();
+        env.monitors = env.monitors[..1].into();
+        cx.notify();
+        saved
+    });
+    shot(&prefs, "environment-monitor-disconnected");
+    drive(&prefs, move |p, _, cx| {
+        Arc::make_mut(&mut p.snapshot).environment.monitors = full_monitors;
+        cx.notify();
+    });
+    settle(&prefs);
+    click(&prefs, 950., 143.);
+    for _ in 0..4 {
+        keypress(&prefs, "up");
+    }
+    keypress(&prefs, "enter");
+    assert!(matches!(
+        next(),
+        Ok(Command::Monitor(island_core::MonitorPolicy::Cursor))
+    ));
     drive(&prefs, |p, _, cx| {
         Arc::make_mut(&mut p.snapshot).environment.dock_position = Custom {
             edge: island_core::DockEdge::Right,
@@ -1349,7 +1602,11 @@ fn environment() {
         cx.notify();
     });
     settle(&prefs);
-    click(&prefs, 937., 681.);
+    shot(&prefs, "startup");
+    click(&prefs, 80., 392.);
+    shot(&prefs, "shortcuts");
+    assert_eq!(drive(&prefs, |p, _, _| p.page), Page::Shortcuts);
+    click(&prefs, 958., 214.);
     keypress(&prefs, "ctrl-f12");
     assert!(rx.try_recv().is_err());
     thread::sleep(Duration::from_millis(350));
@@ -1357,10 +1614,10 @@ fn environment() {
     keypress(&prefs, "escape");
     keypress(&prefs, "ctrl-alt-k");
     assert!(rx.try_recv().is_err());
-    click(&prefs, 937., 681.);
+    click(&prefs, 958., 214.);
     keypress(&prefs, "ctrl-alt-k");
     assert!(
-        matches!(next(), Ok(Command::Hotkey(config)) if config.binding == "Ctrl+Alt+K".parse().unwrap())
+        matches!(next(), Ok(Command::Hotkey { target: (key, None), next: Some(config), .. }) if key.as_ref() == "host.preferences" && config.binding == "Ctrl+Alt+K".parse().unwrap())
     );
     prefs.open(Target::About).unwrap();
     shot(&prefs, "about");
@@ -1399,7 +1656,7 @@ fn environment() {
     shot(&prefs, "allowlists-compact-dark");
     assert!(drive(&prefs, |p, _, _| !p.installing()
         && p.page == Page::Environment));
-    click(&prefs, 30., 392.);
+    click(&prefs, 30., 436.);
     click(&prefs, 590., 115.);
     assert!(matches!(next(), Ok(Command::CancelDownload(7))));
     click(&prefs, 590., 115.);

@@ -432,7 +432,7 @@ impl Panel {
             if self.snapshot.scanning {
                 self.target = Some((target, menu_focus));
             } else {
-                self.error = Some(format!("找不到插件「{id}」"));
+                self.error = Some(format!("找不到插件「{id}」").into());
                 self.navigate(Page::Plugins, w, cx);
             }
             return;

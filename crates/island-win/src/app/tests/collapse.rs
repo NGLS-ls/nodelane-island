@@ -629,22 +629,27 @@ fn failed_hook_install_during_navigation_keeps_prominent_until_timeout() -> Resu
 }
 
 #[test]
-fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<(), Error> {
+fn shortcuts_open_on_demand_without_activating_keyboard_navigation() -> Result<(), Error> {
+    use island_core::{
+        HotkeyConfig,
+        hotkey::{CommandTarget, PAUSE},
+    };
     desktop_fixture(
         vec![],
         |app, name| {
             let input = app.input_window.0;
             let external = win_events::Source::on_desktop(input, Some(name))?;
             keyboard::tests::FOREGROUND.set(Some(external.window));
-            let (_tx, rx) = mailbox::channel(&app.monitor_point)?;
+            let (tx, rx) = mailbox::channel(&app.monitor_point)?;
             app.hotkeys = Some(Hotkeys::default());
             let config = HotkeyConfig {
                 enabled: true,
                 binding: "Ctrl+Alt+Shift+F22".parse().unwrap(),
             };
+            app.configure_hotkeys(Bindings::from([(PAUSE.into(), config)]), &rx);
             assert_eq!(
-                app.configure_hotkey(config, &rx),
-                Some(HotkeyStatus::Registered(config.binding))
+                tx.hotkey_status()[PAUSE],
+                HotkeyStatus::Registered(config.binding)
             );
             let mut now = Duration::ZERO;
             app.stage.handle(Input::AutoHideDock(true), now);
@@ -668,26 +673,18 @@ fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<()
                 assert!(app.messages(&rx, start, &mut |_| {})?);
                 Ok(())
             };
-            let hotkey = |app: &mut App| {
-                let key = config.binding;
-                send(
-                    app,
-                    WM_HOTKEY,
-                    1,
-                    ((key.vk() << 16) | key.modifiers()) as isize,
-                )
-            };
+            let data = ((config.binding.vk() << 16) | config.binding.modifiers()) as isize;
             for (name, priority) in [("first", 4), ("second", 3), ("third", 2), ("fourth", 1)] {
                 app.stage.handle(activity(name, priority), start.elapsed());
             }
             keyboard::tests::DENY_FOREGROUND.set(true);
-            hotkey(app)?;
+            app.begin_navigation(start.elapsed())?;
             keyboard::tests::DENY_FOREGROUND.set(false);
             assert!(app.stage.arbiter().decision().dock.is_empty());
             assert!(app.keyboard_focus.is_none());
             app.draw(false, start.elapsed())?;
             assert_eq!(app.stage.frame().blobs[0].contour.blob.height, 8.);
-            hotkey(app)?;
+            app.begin_navigation(start.elapsed())?;
             assert!(app.windows_visible && app.stage.navigating() && app.keyboard_focus.is_some());
             assert!(app.stage.focus_ring().is_some());
             let first = Owner::Activity(ActivityId::new("region", "first"));
@@ -722,7 +719,7 @@ fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<()
             settle(&mut app.stage, &mut now);
 
             // 获得焦点后，三点与各行都应走正常键盘导航，不能仍只接收 Esc。
-            hotkey(app)?;
+            app.begin_navigation(start.elapsed())?;
             send(app, WM_KEYDOWN, VK_TAB.0 as usize, 0)?;
             assert_eq!(
                 app.stage
@@ -758,6 +755,139 @@ fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<()
             assert!(!app.stage.navigating() && !app.stage.more_open());
             assert!(app.stage.focused_button().is_none() && app.keyboard_focus.is_none());
             assert_eq!(keyboard::foreground_window(), external.window);
+
+            // 原注册从宿主转给插件，不用释放再抢占组合键。
+            let action: Arc<str> = "region.play@test".into();
+            tx.send(Input::Commands(
+                "region".into(),
+                5,
+                Arc::new([(action.clone(), CommandTarget::Action("play".into()))].into()),
+            ))?;
+            tx.send(Input::Hotkeys(Bindings::from([(action, config)])))?;
+            let action = |app: &mut App| -> Result<u64, Error> {
+                send(app, WM_HOTKEY, 1, data)?;
+                assert!(app.keyboard_focus.is_none());
+                assert_eq!(keyboard::foreground_window(), external.window);
+                Ok(app
+                    .stage
+                    .drain_events()
+                    .find_map(|event| match event {
+                        StageEvent::Command {
+                            generation: 5,
+                            id,
+                            serial,
+                            ..
+                        } if &*id == "play" => Some(serial),
+                        _ => None,
+                    })
+                    .unwrap())
+            };
+            let serial = action(app)?;
+            let target = ActivityId::new("region", "third");
+            tx.send(Input::ExpandCommand(target.clone(), 5, serial))?;
+            app.messages(&rx, start, &mut |_| {})?;
+            let third = Some(Owner::Activity(target));
+            assert_eq!(app.stage.arbiter().decision().expanded, third);
+            let assert_passive = |app: &App| {
+                assert!(app.keyboard_focus.is_none() && !app.stage.navigating());
+                assert!(app.stage.focus_ring().is_none());
+                assert_eq!(keyboard::foreground_window(), external.window);
+                // SAFETY: 核对私有桌面上的实际输入焦点和窗口样式。
+                unsafe {
+                    assert_ne!(GetFocus(), input);
+                    assert_ne!(
+                        GetWindowLongPtrW(input, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0,
+                        0
+                    );
+                }
+            };
+            assert_passive(app);
+            // 岛内点击不改变前台，仍须阻止先前的回调把用户正在看的内容换走。
+            settle(&mut app.stage, &mut now);
+            app.draw(false, now)?;
+            let serial = action(app)?;
+            let card = app
+                .stage
+                .frame()
+                .blobs
+                .iter()
+                .find(|b| b.id == BlobId::Expanded(Anchor::Dock))
+                .unwrap()
+                .contour
+                .center;
+            for kind in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                send(app, kind, 0, mouse(app, kind, card).lParam.0)?;
+            }
+            tx.send(Input::ExpandCommand(
+                ActivityId::new("region", "first"),
+                5,
+                serial,
+            ))?;
+            app.messages(&rx, start, &mut |_| {})?;
+            assert_eq!(app.stage.arbiter().decision().expanded, third);
+            assert_passive(app);
+            let activity: Arc<str> = "region.activity@test/second".into();
+            tx.send(Input::Hotkeys(Bindings::from([(activity.clone(), config)])))?;
+            tx.send(Input::Commands(
+                "region".into(),
+                6,
+                Arc::new([(activity, CommandTarget::Activity("second".into()))].into()),
+            ))?;
+            app.messages(&rx, start, &mut |_| {})?;
+            let toggle = |app: &mut App| send(app, WM_HOTKEY, 2, data);
+            keyboard::tests::DENY_FOREGROUND.set(true);
+            toggle(app)?;
+            keyboard::tests::DENY_FOREGROUND.set(false);
+            let second = Some(Owner::Activity(ActivityId::new("region", "second")));
+            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            assert_passive(app);
+            let serial = external.record(true)?;
+            keyboard::tests::FOREGROUND.set(Some(input));
+            toggle(app)?;
+            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            assert!(tx.captured_hotkey().is_none());
+            keyboard::tests::FOREGROUND.set(Some(external.window));
+            toggle(app)?;
+            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            let captured = Some((serial, config.binding));
+            assert_eq!(tx.captured_hotkey(), captured);
+            // SAFETY: 录制时向自有输入窗投递；刻意等到取消并开始下一次录制后才消费。
+            unsafe { PostMessageW(Some(input), WM_HOTKEY, WPARAM(2), LPARAM(data))? };
+            external.record(false)?;
+            assert_ne!(external.record(true)?, serial);
+            app.messages(&rx, start, &mut |_| {})?;
+            assert_eq!(tx.captured_hotkey(), captured);
+            // SAFETY: 再模拟子进程未析构录制器，由宿主收尾，迟到的组合键不能触发收起。
+            unsafe { PostMessageW(Some(input), WM_HOTKEY, WPARAM(2), LPARAM(data))? };
+            keyboard::finish_recording(input);
+            app.messages(&rx, start, &mut |_| {})?;
+            assert_eq!(app.stage.arbiter().decision().expanded, second);
+            // 私有桌面直接投递的按键没有物理间隔，跨过 Windows 最粗的 15.625 ms 时钟刻度。
+            thread::sleep(Duration::from_millis(16));
+            toggle(app)?;
+            assert!(app.stage.arbiter().decision().expanded.is_none());
+            assert_passive(app);
+
+            // 把插件键转回宿主。原插件在配置受理前退出，旧路由立即失效，预留仍生效。
+            let keys = app.hotkeys.as_mut().unwrap();
+            assert_eq!(
+                keys.reserve(PAUSE, config.binding, |_, _| unreachable!()),
+                HotkeyStatus::Registered(config.binding)
+            );
+            tx.send(Input::Commands("region".into(), 6, Arc::default()))?;
+            toggle(app)?;
+            assert!(
+                tx.hotkey_status().is_empty() && app.stage.arbiter().decision().expanded.is_none()
+            );
+            assert!(Registration::new(app.render_window.0, 3, config.binding).is_err());
+            tx.finish_hotkeys(Some(Bindings::from([(PAUSE.into(), config)])))?;
+            toggle(app)?;
+            assert!(
+                app.stage
+                    .drain_events()
+                    .any(|e| matches!(e, StageEvent::TogglePause))
+            );
+            assert_passive(app);
             Ok(external)
         },
         |_| {},
@@ -766,6 +896,10 @@ fn hotkey_reveals_on_demand_from_the_bar_and_escape_returns_focus() -> Result<()
 
 #[test]
 fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Result<(), Error> {
+    use island_core::{
+        HotkeyConfig,
+        hotkey::{CommandTarget, PAUSE, PREFERENCES},
+    };
     use windows::Win32::System::Threading::WaitForSingleObject;
     desktop_fixture(
         vec![],
@@ -780,50 +914,128 @@ fn retrying_a_real_hotkey_conflict_swaps_the_binding_only_after_release() -> Res
                 assert!(app.messages(&rx, start, &mut |_| {})?);
                 Ok(())
             };
-            let apply = |app: &mut App, config| {
+            let reserve_for = |app: &mut App, key: &str, binding| {
                 let worker = tx.clone();
-                let request = thread::spawn(move || worker.apply_hotkey(config));
+                let key = key.into();
+                let request = thread::spawn(move || worker.reserve_hotkey(key, binding));
                 pump(app)?;
                 request.join().unwrap()
             };
+            let reserve = |app: &mut App, binding| reserve_for(app, PAUSE, binding);
             let original = "Ctrl+Alt+Shift+F23".parse().unwrap();
             let requested = "Ctrl+Alt+Shift+F24".parse().unwrap();
-            let config = |binding| HotkeyConfig {
-                enabled: true,
-                binding,
+            let config = |binding| {
+                Bindings::from([(
+                    PAUSE.into(),
+                    HotkeyConfig {
+                        enabled: true,
+                        binding,
+                    },
+                )])
             };
-            assert!(tx.apply_hotkey(config(original)).is_err());
+            assert!(tx.reserve_hotkey(PAUSE.into(), original).is_err());
             let (changes, observed) = mpsc::channel();
             let status = tx.clone();
             let subscription = tx.subscribe_hotkey(move || {
-                changes.send(status.hotkey_status()).unwrap();
+                changes.send(status.hotkey_status()[PAUSE]).unwrap();
             });
-            tx.send(Input::Hotkey(config(original)))?;
+            tx.send(Input::Hotkeys(config(original)))?;
             pump(app)?;
             assert_eq!(
                 observed.try_recv().unwrap(),
                 HotkeyStatus::Registered(original)
             );
+            // 确认转让后目标先退役，预注册必须拒绝；同名静态操作仍可离线配置。
+            let activity = "probe.activity@test/cpu";
+            tx.send(Input::Commands(
+                "probe".into(),
+                1,
+                Arc::new([(activity.into(), CommandTarget::Activity("cpu".into()))].into()),
+            ))?;
+            tx.send(Input::Commands("probe".into(), 1, Arc::default()))?;
+            pump(app)?;
+            assert!(reserve_for(app, activity, original).is_err());
+            assert_eq!(
+                reserve_for(app, "probe.activity@test", original)?,
+                HotkeyStatus::Registered(original)
+            );
+            tx.finish_hotkeys(None)?;
+            pump(app)?;
+            assert_eq!(
+                tx.hotkey_status()[PAUSE],
+                HotkeyStatus::Registered(original)
+            );
+            assert!(Registration::new(app.render_window.0, 4, original).is_err());
             let occupied = Registration::new(app.render_window.0, 3, requested)?;
+            assert_eq!(
+                reserve_for(app, "probe.activity@test", requested)?,
+                HotkeyStatus::Conflict {
+                    requested,
+                    active: None
+                }
+            );
+            assert_eq!(
+                observed.try_recv().unwrap(),
+                HotkeyStatus::Registered(original)
+            );
             let conflict = HotkeyStatus::Conflict {
                 requested,
                 active: Some(original),
             };
-            assert_eq!(apply(app, config(requested))?, conflict);
+            assert_eq!(reserve(app, requested)?, conflict);
             assert_eq!(observed.try_recv().unwrap(), conflict);
-            tx.send(Input::Hotkey(config(requested)))?;
+            // 偏好手改为被占用的键后仍用旧键。暂停命令接管新键失败，两边旧键都不能释放。
+            let other = "Ctrl+Alt+Shift+F21".parse().unwrap();
+            let both = |binding| {
+                let mut keys = config(original);
+                keys.insert(
+                    PREFERENCES.into(),
+                    HotkeyConfig {
+                        enabled: true,
+                        binding,
+                    },
+                );
+                keys
+            };
+            tx.send(Input::Hotkeys(both(other)))?;
+            tx.send(Input::Hotkeys(both(requested)))?;
             pump(app)?;
-            assert!(observed.try_recv().is_err());
+            drop(subscription);
+            assert_eq!(reserve(app, requested)?, conflict);
+            assert_eq!(
+                tx.hotkey_status()[PREFERENCES],
+                HotkeyStatus::Conflict {
+                    requested,
+                    active: Some(other)
+                }
+            );
+            assert!(Registration::new(app.render_window.0, 5, other).is_err());
             assert!(Registration::new(app.render_window.0, 4, original).is_err());
             drop(occupied);
-            drop(subscription);
+            // 写入前复核失败仅撤销预注册，原有两条路由和实际注册保持不变。
             assert_eq!(
-                apply(app, config(requested))?,
+                reserve(app, requested)?,
                 HotkeyStatus::Registered(requested)
             );
-            assert_eq!(tx.hotkey_status(), HotkeyStatus::Registered(requested));
-            assert!(observed.try_recv().is_err());
+            assert!(Registration::new(app.render_window.0, 3, requested).is_err());
+            tx.finish_hotkeys(None)?;
+            pump(app)?;
+            drop(Registration::new(app.render_window.0, 3, requested)?);
+            assert!(Registration::new(app.render_window.0, 5, other).is_err());
+            assert!(Registration::new(app.render_window.0, 4, original).is_err());
+            assert_eq!(
+                reserve(app, requested)?,
+                HotkeyStatus::Registered(requested)
+            );
+            tx.finish_hotkeys(Some(config(requested)))?;
+            pump(app)?;
+            assert_eq!(
+                tx.hotkey_status()[PAUSE],
+                HotkeyStatus::Registered(requested)
+            );
+            assert!(!tx.hotkey_status().contains_key(PREFERENCES));
             let _released = Registration::new(app.render_window.0, 4, original)?;
+            let _other_released = Registration::new(app.render_window.0, 5, other)?;
             Ok(())
         },
         |_| {},
@@ -1170,8 +1382,11 @@ fn set_cursor(s: &Sample<'_>, p: Point) {
 fn mouse_message(s: &Sample<'_>, kind: u32, p: Point) {
     set_cursor(s, p);
     let screen = s.display.screen(p);
-    let x = (screen.x - s.display.work.left) as u16;
-    let y = (screen.y - s.display.work.top) as u16;
+    let mut window = RECT::default();
+    // SAFETY: The private desktop owns this input window on its UI thread.
+    unsafe { GetWindowRect(s.input, &mut window).unwrap() };
+    let x = (screen.x - window.left) as u16;
+    let y = (screen.y - window.top) as u16;
     let pos = match kind {
         WM_MOUSEMOVE => LPARAM(((u32::from(y) << 16) | u32::from(x)) as isize),
         WM_MOUSELEAVE => LPARAM(0),

@@ -241,7 +241,7 @@ Windows 11 用 `Segoe UI Variable Text`（DirectWrite 只登记 Display、Text�
 | 拾起反馈 | 被拖 Blob `scale 1.04×`；双层阴影按 4.1 表在 `Compact` 与 `Expanded` 两档间取 `50%` 插值 | `spring.micro` |
 | 跟手 | Blob 中心 = 指针 − 按下时的抓取偏移，逐帧重定向 | `spring.drag` `0.10 s / 1.00` |
 | 整条移动 Dock | 右键或 `Alt` + 左键拖动含 Idle 的 Dock。沿用 `4 DIP` 阈值；松手按指针所在工作区最近边保存中心万分比，或保存任务栏侧别，继续遵循目标显示器策略。按 Esc、失去捕获或 `prominent` 抢占时还原，移动 Dock 不参与合体 | `spring.drag` |
-| 底部任务栏 | 指针进入任务栏按左右半区预览，过中线 `8 DIP` 换侧；预览和悬停不放大，松手才请求占位。左侧在小组件与开始按钮之间向右生长，右侧在窗口列表与系统托盘之间向左生长。空隙至少 `184 DIP`，两端各留 `8 DIP`，多单元上限 `480 DIP`；沿用精简和更多。紧凑态高 `34 DIP`，垂直居中，向工作区展开。空间不足、任务栏自动隐藏或无法测量时退回同侧下角，恢复时回原侧。拖出恢复工作区吸附 | 进出空隙、换侧和避让系统按钮时直接定位；滚轮轻弹和显隐回弹均限制在可点击空隙内 |
+| 底部任务栏 | Dock 和 Detached Blob 按指针所在半区预览，过中线 `8 DIP` 换侧，`Esc` 取消。每屏每侧一条，Dock 优先，其余按停放顺序。拖入的单元或 Detached Blob 仅在指针落入已有胶囊的 `16 DIP` 吸附框时合体。左侧在小组件与开始按钮之间向右生长，右侧在窗口列表与系统托盘之间向左生长。空隙至少 `184 DIP`，两端各留 `8 DIP`，多单元上限 `480 DIP`；沿用各自的精简与折叠规则。紧凑态高 `34 DIP`，垂直居中，向工作区展开。侧别被占、空间不足、任务栏自动隐藏或无法测量时在同侧工作区避让，恢复时回原侧。拖出恢复工作区吸附 | 进出空隙、换侧、合体和避让系统按钮时直接定位；预览和悬停不放大，滚轮轻弹和显隐回弹均限制在可点击空隙内 |
 | 四边吸附 | 指针距工作区边缘 `≤ 24 DIP` 进入、`> 40 DIP` 离开，角落新边近 `> 8 DIP` 时换边。方向变化时保留抓取偏移至新轮廓内；Detached Blob 松手优先合体，其次沿吸附边避让，否则自由停放。Transient 不参与 | `spring.morph.retarget` |
 | 液态撕出单单元 | 起拖瞬间在被抓单元当前屏幕框处生成新单单元 Blob 承载该 Activity（内容层原样移交，零闪烁；若被撕单元原处于同舱 `Minimal`，在断桥或脱离松手时撑开为单单元 `Compact` 宽度并 `fade` 切换 `minimal → compact`）；原胶囊立即移除该单元并按 `0.36 s / 0.86` 平滑合拢剩余单元（Dock 变空则缩回 `Idle`） | 原胶囊 `spring.morph.merge`；成形 `spring.morph.elastic` |
 | 液桥滞回状态 | 被拖（或恢复飞行）Blob 与每个候选静止目标胶囊记录「相连 / 断开」（同一时刻至多与净距最小的一个目标胶囊相连）：断开 → 相连于 **`g ≤ 6.5 DIP`**；相连 → 断开于 **`g ≥ 12 DIP`**（拉伸中：拖动或 Placement 恢复飞行）或 `g ≥ 6.5 DIP`（松手归并飞行）。从原胶囊撕出或自 Dock 恢复飞行的新 Blob 初始与源胶囊相连 | — |
@@ -254,7 +254,7 @@ Windows 11 用 `Segoe UI Variable Text`（DirectWrite 只登记 Display、Text�
 | 恢复 Placement | 带 Placement 的分组按所选停靠区位置在停放屏幕生成（同时飞行的恢复至多 `4` 个，其余排队），飞向经三步钳制的 Placement。与 Dock 同屏时按拉伸液桥规则液态分离 | `spring.morph.elastic` |
 | Z 序 | 展开体及其锚点 > 拖动中 > 飞行中 > 静止（后静止者在上）。没有液桥关系的重叠 Blob 按 Z 序各自绘制填充、描边与阴影 | — |
 
-- **Placement 持久化结构**：按 Detached Blob 分组记录松手所在显示器、工作区归一化中心 `(fx, fy) ∈ [0, 1]²`、可选吸附边 `edge` 及沿主轴排列的有序 `ActivityId` 列表。Dock 换屏不带走分组；跨屏拖动时按目标屏重新定位，断开原屏液桥。异屏归位时在原屏退场，单元在 Dock 内出现。
+- **Placement 持久化结构**：按 Detached Blob 分组记录松手所在显示器、工作区归一化中心 `(fx, fy) ∈ [0, 1]²`、可选吸附边 `edge` 及沿主轴排列的有序 `ActivityId` 列表。任务栏停放另记 `taskbar = true`，左、右分别用底边 `(0, 1)`、`(1, 1)` 恢复。Dock 换屏不带走分组；跨屏拖动时按目标屏重新定位，断开原屏液桥。异屏归位时在原屏退场，单元在 Dock 内出现。
 - **悬停与按下**：单单元胶囊整体微缩放（悬停 `1.025×`、按下 `0.96×`）；多单元胶囊外框不整体放大，改为被指向单元浮现同心 `surface.hover` / `surface.pressed` 胶囊浅底（见第 3 节）。
 
 ### 2.7 附着展开与液态迁移
@@ -352,7 +352,7 @@ Windows 11 用 `Segoe UI Variable Text`（DirectWrite 只登记 Display、Text�
 | **右键菜单** | Dock、更多行、Detached Blob 或附着展开体 `WM_RBUTTONUP`（位移 `< 4 DIP`），锚定光标下 `6 DIP` | 宿主统一紧凑菜单：底色 `#141416F2`、`1px` 描边 `#FFFFFF1F`、圆角 `12 DIP`、内边距 `4 DIP`、项高 `30 DIP`、宽 `168–220 DIP`、字号 `13 DIP`；右键命令最多 `5` 项，禁止嵌套子菜单 | `scale 0.94→1.00` + `opacity 0→1`，`0.20 s / 1.00` |
 | **拖动 (`Drag`)** | 左键拖单元撕出 Activity；左键拖单单元 Detached Blob 或右键/`Alt`+左键拖 Dock 与 Detached Blob 整条平移（位移均 `≥ 4 DIP`）。输入窗持有 capture，失 capture 时还原 Dock、原地松开 Detached Blob | 拾起 `1.04×` 跟手；Detached Blob 可与 Dock **或任意静止 Detached Blob** 拉出液桥，`g = 12 DIP` 断开脱离，`g ≤ 6.5 DIP` 吸附、松手按落点插槽无缝合为单条连续胶囊 | 见 2.6 |
 | **滚轮 (`Wheel`)** | 每格 `±120 delta`，滚动正文按增量处理，轮换 **`140 ms` 节流**防触控板连跳 | 按指针命中位置处理：展开体内消费滚轮，不穿透，更多在列表范围内纵向浏览（§3.1）；可交互的 Dock / Detached Blob 仍可轮换超宽焦点单元，Dock 还可唤出或轮换 `on_demand` Activity。轮换重排须保留仍有效的展开单元及其锚点；仅当被展开的临时单元离席时才收起其展开体 | 单元轮换 `blur` + `±6 DIP` 横向轻弹，`0.28 s / 0.85` |
-| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 除显式激活正文编辑框，鼠标操作不夺走前台应用焦点。全局快捷键（默认 `Win + Alt + I`，可在 `NodeLane Island 插件与偏好` 中改绑或关闭）临时激活键盘导航：绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），`Tab`/`←`/`→` 在可见目标间移焦（滑块聚焦时方向键调值），`Enter`/`Space` 激活按钮、开关或单元，`Esc` 在滑块捕获期间取消拖动，否则立即收起并 `0 ms` 归还先前 `HWND` 焦点。更多的键盘操作见 §3.1 | 焦点环切入 `0.16 s / 1.00` |
+| **键盘焦点（不抢焦点）** | 窗口常设 `WS_EX_NOACTIVATE \| WS_EX_TOOLWINDOW \| WS_EX_TOPMOST`，响应 `MA_NOACTIVATE` | 单击和快捷键展开均不启动键盘导航，仅设置 `autofocus` 的[正文编辑框](../plugin-api/views/content.md#正文编辑框)自动借焦点。仅在键盘导航中绘制 `2 DIP` 白色焦点环（`#FFFFFFFF`，外偏移 `2 DIP`），`Tab`/`←`/`→` 在可见目标间移焦（滑块聚焦时方向键调值），`Enter`/`Space` 激活按钮、开关或单元，`Esc` 在滑块捕获期间取消拖动，否则立即收起并 `0 ms` 归还先前 `HWND` 焦点。更多的键盘操作见 §3.1 | 焦点环切入 `0.16 s / 1.00` |
 
 竖排时还可用 `↑` / `↓` 沿主轴移焦。精简单元的浅底宽 `26 DIP`，横向读数向内舒展，指针从原单元经过间隙移到读数时保持显示。
 
@@ -360,7 +360,9 @@ Windows 11 用 `Segoe UI Variable Text`（DirectWrite 只登记 Display、Text�
 
 **按需显示**：未脱离的 `on_demand` Activity 声明 [`active = true`](../plugin-api/publication.md#activity) 时自动加入 Dock，沿用常驻单元的排序与折叠规则，不自动展开。停止活跃时退出 Dock；若用户正展开该项，则转为临时单元，按下述规则归还。Hidden 不自动显示。
 
-**临时唤出**取未脱离且非活跃的 `on_demand` Activity。按 Priority 从高到低，同值时后到者优先，更新不改变顺序。单击 Idle 唤出首项，Dock 滚轮双向轮换、归还。从小黑条按聚焦快捷键恢复 Dock 时，若没有展开体或可见单元，优先唤出首项，再按 `Tab` 可移焦至 Detached Blob。无候选或 Hidden 时不唤出。
+**临时唤出**取未脱离且非活跃的 `on_demand` Activity。按 Priority 从高到低，同值时后到者优先，更新不改变顺序。单击 Idle 唤出首项，Dock 滚轮双向轮换、归还。无候选或 Hidden 时不唤出。
+
+[快捷命令](../plugin-api/commands.md)可直接指定要展开的 Activity。按需或折叠在「更多」中的目标先切入 Dock；已脱离的目标在原 Detached Blob 展开。展开或切换时不显示焦点环。指针移入阅读保护区后才按普通移出规则收起；在此之前点击岛外或再按活动快捷键也可收起。Hidden、关闭渠道或强提醒期间不展开。
 
 **三点**使用 §1.3 的独立热区，优先于正文。常态 `text.secondary`，悬停提亮至 `text.primary`，按下仅点组缩至 `0.96×`。入口起拖取消点击，位移 `< 4 DIP` 时松手打开更多。
 

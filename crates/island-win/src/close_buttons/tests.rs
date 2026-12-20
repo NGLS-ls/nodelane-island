@@ -5,6 +5,21 @@ use windows::Win32::UI::Accessibility::{
 };
 
 #[test]
+fn tab_burst_keeps_one_final_scan_unless_a_window_request_supersedes_it() {
+    use std::time::Duration;
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    // 用零时长模拟持续操作已到采样上限，最后一条通知不能因出队而丢失。
+    tx.send(()).unwrap();
+    assert!(tabs::settle_tabs(&rx, Duration::ZERO, || true));
+    assert!(!tabs::settle_tabs(&rx, Duration::ZERO, || true));
+
+    tx.send(()).unwrap();
+    assert!(!tabs::settle_tabs(&rx, Duration::ZERO, || false));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn pending_wake_delivers_only_the_latest_matching_generation() {
     let source = Source {
         hwnd: 1,

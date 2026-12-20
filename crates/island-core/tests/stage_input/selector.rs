@@ -55,6 +55,182 @@ fn open(h: &mut Host) -> Rect {
 }
 
 #[test]
+fn shortcut_switches_between_more_and_detached_without_reparking() {
+    let mut h = timers(9, false);
+    open(&mut h);
+    h.input(Input::OpenActivity(id("T9"), true));
+    h.ticks(180);
+    assert!(!h.stage.more_open() && !h.stage.navigating());
+    assert!(h.stage.focus_ring().is_none());
+    assert_eq!(
+        h.stage.presentation(&id("T9")),
+        Some(Presentation::Expanded)
+    );
+    h.input(restore(id("parked"), Placement::clamped(0.25, 0.5)));
+    h.upsert(snapshot("parked", 10));
+    h.ticks(180);
+    let anchor = h.anchor("parked");
+    assert!(matches!(anchor, Anchor::Detached(_)));
+    // 指针还没进入 Dock，在另一条胶囊上小幅滚动不算移出。
+    let point = h.center(anchor);
+    h.input(Input::Move(point));
+    h.input(Input::Wheel { point, delta: 12 });
+    assert_eq!(h.stage.collapse_deadline(), None);
+    for _ in 0..2 {
+        h.input(Input::OpenActivity(id("parked"), false));
+        h.ticks(180);
+        assert_eq!(
+            h.stage.presentation(&id("parked")),
+            Some(Presentation::Expanded)
+        );
+        assert_eq!(h.anchor("parked"), anchor);
+        assert!(!h.stage.navigating() && h.stage.focus_ring().is_none());
+    }
+    h.input(Input::OpenActivity(id("parked"), true));
+    assert!(h.stage.arbiter().decision().expanded.is_none() && !h.stage.navigating());
+    h.input(Input::OpenActivity(id("T3"), true));
+    h.input(Input::OutsideDown);
+    assert!(h.stage.arbiter().decision().expanded.is_none() && !h.stage.navigating());
+}
+
+#[test]
+fn shortcut_waits_for_pointer_entry_then_collapses_like_a_click() {
+    let mut h = Host::new(false);
+    h.input(Input::Configure("test".into(), policy()));
+    h.upsert(timer(1));
+    let outside = Point::new(25., 400.);
+    for toggle in [true, false] {
+        h.input(Input::Move(outside));
+        h.input(Input::OpenActivity(id("T1"), toggle));
+        assert_eq!(h.stage.collapse_deadline(), None);
+        h.input(Input::Leave);
+        h.stage.sample_pointer(Some(outside), h.now);
+        h.ticks(180);
+        assert_eq!(
+            h.stage.presentation(&id("T1")),
+            Some(Presentation::Expanded)
+        );
+        assert_eq!(h.stage.next_deadline(), None);
+        assert_eq!(h.ticks(144), 0);
+        if toggle {
+            h.input(Input::OpenActivity(id("T1"), true));
+        } else {
+            h.input(Input::Move(h.blob(&CARD).contour.center));
+            h.input(Input::Move(outside));
+            assert_eq!(
+                h.stage.collapse_deadline(),
+                Some(h.now + Duration::from_millis(450))
+            );
+            h.ticks(80);
+        }
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+        h.ticks(500);
+        assert!(h.stage.arbiter().decision().dock.is_empty());
+    }
+}
+
+#[test]
+fn shortcut_ignores_stationary_move_messages_when_content_resizes() {
+    use island_core::activity::ExpandedSize;
+    let mut h = Host::new(false);
+    let mut activity = snapshot("live", 1);
+    activity.views.expanded.size = ExpandedSize::Xl;
+    h.upsert(activity.clone());
+    h.ticks(180);
+    let point = Point::new(h.center(Anchor::Dock).x, viewport().work.y + 220.);
+    h.stage.sample_pointer(Some(point), h.now);
+    h.input(Input::OpenActivity(id("live"), true));
+    h.ticks(180);
+    assert!(h.stage.keeps_user_expansion(point));
+    // 输入区盖住静止指针，Windows 也可能补发同坐标移动。
+    h.input(Input::Move(point));
+    activity.views.expanded.size = ExpandedSize::S;
+    h.upsert(activity);
+    h.ticks(180);
+    assert!(!h.stage.keeps_user_expansion(point));
+    assert_eq!(
+        h.stage.presentation(&id("live")),
+        Some(Presentation::Expanded)
+    );
+}
+
+pub(super) fn open_queued(activity: ActivitySnapshot) -> Host {
+    let mut h = Host::new(false);
+    for i in 1..=4 {
+        let name = format!("item{i}");
+        h.input(restore(id(&name), Placement::clamped(i as f32 / 6., 0.5)));
+        h.upsert(snapshot(&name, 1));
+    }
+    let target = activity.id.clone();
+    h.input(restore(target.clone(), Placement::clamped(5. / 6., 0.5)));
+    h.upsert(activity);
+    assert_eq!(h.detached().count(), 4);
+    h.input(Input::Move(Point::new(25., 900.)));
+    h.input(Input::OpenActivity(target, true));
+    h
+}
+
+#[test]
+fn shortcut_keeps_a_queued_detached_activity_open_after_restore() {
+    let mut h = open_queued(snapshot("item5", 1));
+    h.ticks(500);
+    assert_eq!(h.detached().count(), 5);
+    assert_eq!(
+        h.stage.presentation(&id("item5")),
+        Some(Presentation::Expanded)
+    );
+    assert_eq!(h.stage.next_deadline(), None);
+}
+
+#[test]
+fn shortcut_respects_hidden_off_retirement_and_prominent_alerts() {
+    let mut h = Host::new(true);
+    let mut p = policy();
+    p.channels.insert(
+        "urgent".into(),
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Prominent,
+            enabled: true,
+        },
+    );
+    p.channels.insert(
+        "off".into(),
+        ChannelPolicy::Activity {
+            resident: Residency::Off,
+        },
+    );
+    h.input(Input::Configure("test".into(), p));
+    let mut off = snapshot("off", 5);
+    off.channel = "off".into();
+    h.upsert(off);
+    h.upsert(timer(1));
+    h.input(Input::AutoHideDock(true));
+    h.ticks(600);
+    for name in ["off", "missing"] {
+        h.input(Input::OpenActivity(id(name), true));
+        assert!(h.stage.arbiter().decision().expanded.is_none());
+    }
+    h.input(Input::OpenActivity(id("T1"), true));
+    assert_eq!(
+        h.stage.presentation(&id("T1")),
+        Some(Presentation::Expanded)
+    );
+    h.input(Input::Hidden(true));
+    h.input(Input::OpenActivity(id("T1"), true));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+    h.input(Input::Hidden(false));
+    h.input(alert("urgent", "urgent"));
+    h.input(Input::OpenActivity(id("T1"), true));
+    assert_eq!(
+        h.stage.arbiter().decision().expanded,
+        Some(Owner::Alert(id("urgent")))
+    );
+    h.input(Input::Reload("test".into()));
+    h.input(Input::OpenActivity(id("T1"), true));
+    assert!(h.stage.arbiter().decision().expanded.is_none());
+}
+
+#[test]
 fn side_rows_stay_horizontal_and_open_toward_the_work_area() {
     use island_core::DockPosition;
     for pos in [DockPosition::LeftCenter, DockPosition::RightCenter] {

@@ -155,9 +155,6 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.stationary_click = None;
         self.handle(Input::Leave, now);
-        if self.viewport != viewport {
-            self.retry_displaced();
-        }
         // 换屏或改变 DPI 后，即使工作区数值相同也不能沿用旧坐标。
         self.avoidance = Default::default();
         self.resize_desktop(viewport, monitors, now);
@@ -177,9 +174,17 @@ impl<M: TextMeasurer> Stage<M> {
     }
 
     pub(super) fn snap_to_viewport(&mut self, moving: Option<Anchor>) {
+        self.snap_layout(moving);
+        scene::bridges(&mut self.bodies, self.reduced, 0.);
+        self.dirty = true;
+        self.rebuild_frame(0.);
+        self.canvas_synced = false;
+        self.sync_canvas_hover();
+    }
+
+    pub(super) fn snap_layout(&mut self, moving: Option<Anchor>) {
         // Hidden has no visible layout, but its Blobs must also reveal on the new monitor.
         let hidden_targets = self.concealed().then(|| self.targets());
-        let slot = self.taskbar_slot();
         let targets = hidden_targets.as_deref().unwrap_or(&self.last_targets);
         self.bodies.retain_mut(|body| {
             // 只换停靠位置时，独立停放的胶囊继续自己的动画。
@@ -188,10 +193,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             if let Some(target) = targets.iter().find(|t| t.id == body.id) {
                 body.geom = BoxMotion::new(target.rect, target.radius);
-                if body.id.dock() {
-                    // 进出、换侧和空隙变化都直接定位；普通内容更新沿用同一边界。
-                    body.taskbar_slot = slot;
-                }
+                body.taskbar_slot = target.taskbar_slot;
                 // 胶囊变窄时，同一帧就可能把单元折叠到三点入口。
                 for segment in &mut body.segments {
                     if let Some(plan) = target.segments.iter().find(|p| p.owner == segment.owner) {
@@ -209,11 +211,6 @@ impl<M: TextMeasurer> Stage<M> {
             true
         });
         self.content.move_to_monitor(&self.bodies, moving);
-        scene::bridges(&mut self.bodies, self.reduced, 0.);
-        self.dirty = true;
-        self.rebuild_frame(0.);
-        self.canvas_synced = false;
-        self.sync_canvas_hover();
     }
 
     fn targets(&mut self) -> Vec<Target> {
@@ -274,12 +271,14 @@ impl<M: TextMeasurer> Stage<M> {
             };
             let moving = a == Anchor::Dock && self.dock_drag.is_some();
             let raised = attachment.is_some() || a == Anchor::Dock && self.more_open();
-            let mut rect = match park {
-                Some(p) => Rect::around(p.center, size),
-                None if moving => self.dragged_dock(size),
-                None => self.dock_rect(viewport, size),
+            let taskbar = self.anchor_taskbar(a);
+            let mut rect = match (park, taskbar) {
+                (Some(_), Some((side, slot))) => side.in_slot(slot, size),
+                (Some(p), None) => Rect::around(p.center, size),
+                (None, _) if moving => self.dragged_dock(size),
+                (None, _) => self.dock_rect(size),
             };
-            if !moving && raised && a == Anchor::Dock && rect.y >= viewport.work.bottom() {
+            if !moving && raised && taskbar.is_some() {
                 // 高任务栏或 Idle 的上留白可能超过液桥连接上限，展开期间将锚点靠向工作区。
                 rect.y = rect.y.min(viewport.work.bottom() + 6.);
             } else if !moving && bar {
@@ -331,6 +330,7 @@ impl<M: TextMeasurer> Stage<M> {
                     };
                     Target {
                         id: BlobId::Expanded(a),
+                        taskbar_slot: None,
                         radius,
                         rect,
                         origin: Some(origin),
@@ -371,6 +371,7 @@ impl<M: TextMeasurer> Stage<M> {
             }
             targets.push(Target {
                 id: BlobId::Anchor(a),
+                taskbar_slot: taskbar.map(|(_, slot)| slot),
                 segments,
                 rect,
                 radius: rect.capsule_radius(),
@@ -454,6 +455,7 @@ impl<M: TextMeasurer> Stage<M> {
         );
         Some(Target {
             id: BlobId::Expanded(a),
+            taskbar_slot: None,
             rect,
             origin: Some(anchor),
             radius: 17.,
@@ -835,6 +837,13 @@ impl<M: TextMeasurer> Stage<M> {
         handoff_at: Option<Duration>,
         open_at: Option<(BlobId, Point)>,
     ) {
+        // 按仲裁的展开对象交接，不按布局目标：排队恢复的脱离岛可能数帧后才有实体。
+        if self.awaiting_pointer.is_some()
+            && self.awaiting_pointer != self.arbiter.decision().expanded
+        {
+            self.awaiting_pointer = None;
+            self.arbiter.dock_hover(self.over_dock(), self.now);
+        }
         if !matches!(self.arbiter.decision().expanded, Some(Owner::Overflow(_))) {
             self.clear_more();
         }
@@ -1025,6 +1034,19 @@ impl<M: TextMeasurer> Stage<M> {
         }
         self.sync_scroll(reading);
         self.last_targets = targets;
+        // 先对齐实测空隙变化的簇，再统一建帧。预览即使两侧都无槽也要直接换角。
+        let preview = self.taskbar_preview().map(|(id, _)| id);
+        for i in 0..self.last_targets.len() {
+            let t = &self.last_targets[i];
+            if let BlobId::Anchor(anchor @ Anchor::Detached(id)) = t.id
+                && (preview == Some(id)
+                    || self
+                        .body(&t.id)
+                        .is_some_and(|b| b.taskbar_slot != t.taskbar_slot))
+            {
+                self.snap_layout(Some(anchor));
+            }
+        }
         scene::bridges(&mut self.bodies, self.reduced, 0.);
         self.rebuild_frame(0.);
         self.dirty |= visible_changed;

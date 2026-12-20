@@ -18,7 +18,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{HANDLE, HWND, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Threading::*,
         UI::Shell::PathIsNetworkPathW,
         UI::WindowsAndMessaging::{
@@ -30,6 +30,7 @@ use windows::{
 };
 
 pub use crate::{
+    keyboard::Recording,
     native::{Apartment, Display, FONTS, init_desktop, reduced_motion},
     render::{PreviewRenderer, unpremultiply},
 };
@@ -40,7 +41,7 @@ pub trait Backend: Send {
     fn command(&mut self, command: Command) -> Result<(), String>;
     fn handles(&self) -> Vec<BorrowedHandle<'_>>;
     fn welcome_activated(&self) {}
-    fn monitor_point(&self) -> Option<(i32, i32)> {
+    fn ui(&self) -> Option<&crate::InputSender> {
         None
     }
 }
@@ -207,6 +208,7 @@ fn serve(
 ) -> Result<(), Error> {
     let _apartment = Apartment::init()?;
     let mut backend = factory();
+    let input = backend.ui().map_or(0, |ui| ui.hotkey_input);
     let path = std::env::current_exe()?.with_file_name("island-preferences.exe");
     let mut child = std::process::Command::new(path)
         .stdin(Stdio::piped())
@@ -243,7 +245,7 @@ fn serve(
         let start = Down::Start(
             env!("CARGO_PKG_VERSION").into(),
             target,
-            backend.monitor_point(),
+            backend.ui().map(crate::InputSender::monitor_point),
             shared.lock().bounds,
         );
         // SAFETY: 只给本次创建、持有进程句柄的子进程前台权。
@@ -330,6 +332,7 @@ fn serve(
                 out.down(&mut pipe, &Down::Activate(serial, request))?;
             }
             let mut snapshot = backend.snapshot();
+            snapshot.environment.hotkey_input = input;
             if let Some(error) = &store_failure {
                 Arc::make_mut(&mut snapshot.store).error = Some(error.clone());
             }
@@ -349,14 +352,22 @@ fn serve(
     drop(pipe);
     // 等待时 Child 留在共享槽，宿主退出仍可终止卡在 GPUI 析构中的进程。
     // SAFETY: 只有本线程取走 Child；shutdown 只调用 kill，不会关闭进程句柄。
-    if result.is_ok() && unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0 {
-        shared.lock().child.take();
-        return Ok(());
+    let exited = result.is_ok() && unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0;
+    let mut child = shared.lock().child.take();
+    let result = if exited {
+        Ok(())
+    } else if let Some(child) = &mut child
+        && let Err(error) = child.kill()
+    {
+        Err(error.into())
+    } else {
+        result.and(Err(Error::Check("偏好进程未能按时退出")))
+    };
+    // 子进程异常退出时控件未必析构，即使终止失败也要退出录制状态。
+    if input != 0 {
+        crate::keyboard::finish_recording(HWND(input as _));
     }
-    if let Some(mut child) = shared.lock().child.take() {
-        child.kill()?;
-    }
-    result.and(Err(Error::Check("偏好进程未能按时退出")))
+    result
 }
 
 /// 命令行与托盘消息共用入口校验；这里只检查路径，验签由本地导入流程完成。

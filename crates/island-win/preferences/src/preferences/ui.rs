@@ -4,7 +4,6 @@ mod choice;
 mod feedback;
 mod identity;
 mod picker;
-mod shortcut;
 mod tokens;
 mod viewport;
 
@@ -13,7 +12,6 @@ pub use choice::*;
 pub use feedback::*;
 pub use identity::*;
 pub use picker::*;
-pub use shortcut::*;
 pub use tokens::*;
 pub use viewport::*;
 

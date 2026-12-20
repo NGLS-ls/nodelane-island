@@ -17,4 +17,4 @@ $env:ISLAND_EXPORT_TASKBAR_FRAMES = "$PWD\target\taskbar-frames"
 cargo test --locked -p island-win --lib real_taskbar_drag_and_hit_regions -- --ignored --nocapture
 ```
 
-最后一项需要主屏任务栏两端各有至少 `184 DIP` 空隙，使用本机任务栏、窗口消息、GPU 回读和输入区域验证拖入、换侧和拖出。模块本身需另在启用 Windhawk 的桌面验收：检查窗口列表排满时的溢出、开始按钮与托盘、左右切换、拖动取消、宿主异常退出和 Explorer 重启。
+最后一项需要主屏任务栏两端各有至少 `184 DIP` 空隙，使用本机任务栏、窗口消息、GPU 回读和输入区域验证 Dock 与 Detached Blob 的拖入、换侧和拖出。模块本身需另在启用 Windhawk 的桌面验收：检查窗口列表排满时的溢出、开始按钮与托盘、左右切换、拖动取消、宿主异常退出和 Explorer 重启。

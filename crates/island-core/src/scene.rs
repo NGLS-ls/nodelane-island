@@ -179,6 +179,8 @@ pub struct SceneBlob {
     pub id: BlobId,
     pub owner: Option<Owner>,
     pub contour: Contour,
+    /// 仅锚点本体可在这段实测空隙内接收工作区外的输入。
+    pub taskbar_slot: Option<Rect>,
     /// 水平光栅参照（屏幕 DIP）：Dock 按停靠端对齐，其余 Blob 按中心对齐。
     pub raster_x: f32,
     pub opacity: f32,
@@ -399,6 +401,7 @@ impl Body {
             id: self.id,
             owner: self.owner.clone(),
             contour,
+            taskbar_slot: self.taskbar_slot,
             raster_x: contour.center.x,
             opacity,
             shadows: shadows(self.shadow.value),
@@ -633,7 +636,11 @@ pub(crate) fn bridges(bodies: &mut [Body], reduced: bool, dt: f32) {
             width = match body.bridge_motion {
                 BridgeMotion::Stretching => stretch(gap, &mut connected),
                 BridgeMotion::Flying => {
-                    connected = if connected { gap < 6.5 } else { gap <= 6.5 };
+                    connected = if connected {
+                        gap < BRIDGE_GAP
+                    } else {
+                        gap <= BRIDGE_GAP
+                    };
                     k_meta(gap) * smoothstep(-24., -8., gap)
                 }
                 BridgeMotion::Resting => unreachable!(),

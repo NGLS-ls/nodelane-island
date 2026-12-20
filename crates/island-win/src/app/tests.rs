@@ -443,20 +443,29 @@ fn settle(stage: &mut Stage<impl TextMeasurer>, now: &mut Duration) {
     panic!("Stage did not settle");
 }
 
-struct OwnedRegion(HRGN);
+struct OwnedRegion(HRGN, POINT);
 impl OwnedRegion {
     fn from_window(hwnd: HWND) -> Self {
+        let mut rect = RECT::default();
         // SAFETY: GetWindowRgn copies the live HWND's region into our independent HRGN.
         unsafe {
+            GetWindowRect(hwnd, &mut rect).unwrap();
             let copy = CreateRectRgn(0, 0, 0, 0);
             assert!(!copy.is_invalid());
             assert_ne!(GetWindowRgn(hwnd, copy), RGN_ERROR);
-            Self(copy)
+            Self(
+                copy,
+                POINT {
+                    x: rect.left,
+                    y: rect.top,
+                },
+            )
         }
     }
-    fn contains(&self, p: POINT, d: Display) -> bool {
-        // SAFETY: The copy stays live and PtInRegion expects window-relative coordinates.
-        unsafe { PtInRegion(self.0, p.x - d.work.left, p.y - d.work.top).as_bool() }
+    fn contains(&self, p: POINT, _d: Display) -> bool {
+        // SAFETY: The copy stays live and PtInRegion expects coordinates relative to
+        // the input window, whose origin follows the interactive bounds.
+        unsafe { PtInRegion(self.0, p.x - self.1.x, p.y - self.1.y).as_bool() }
     }
 }
 impl Drop for OwnedRegion {
@@ -635,7 +644,9 @@ fn mouse(app: &App, message: u32, p: Point) -> MSG {
 }
 
 fn mouse_screen(app: &App, message: u32, pos: POINT) -> MSG {
-    let work = app.window_bounds().1;
+    let mut work = RECT::default();
+    // SAFETY: The fixture owns this input window on its UI thread.
+    unsafe { GetWindowRect(app.input_window.0, &mut work).unwrap() };
     let x = (pos.x - work.left) as u16;
     let y = (pos.y - work.top) as u16;
     MSG {
@@ -1214,7 +1225,7 @@ fn covered_window_releases_hover_and_rearms_leave_tracking() -> Result<(), Error
 }
 
 #[test]
-fn work_area_change_keeps_the_renderer_and_moves_the_input_window() -> Result<(), Error> {
+fn work_area_change_keeps_the_renderer_and_tightens_the_input_window() -> Result<(), Error> {
     let _desktop = init_desktop()?;
     let mut app = App::new(true)?;
     let real = app.display;
@@ -1245,7 +1256,66 @@ fn work_area_change_keeps_the_renderer_and_moves_the_input_window() -> Result<()
         GetWindowRect(app.input_window.0, &mut input)?;
     }
     assert_eq!(render, real.rect);
-    assert_eq!(input, real.work);
+    assert_ne!(input, real.work);
+    assert!(input.left >= real.work.left && input.top >= real.work.top);
+    assert!(input.right <= real.work.right && input.bottom <= real.work.bottom);
+    Ok(())
+}
+
+#[test]
+fn input_window_is_a_tight_interactive_rectangle_for_window_detection() -> Result<(), Error> {
+    let _desktop = init_desktop()?;
+    let mut app = App::new(true)?;
+    let mut now = Duration::ZERO;
+    app.stage.handle(activity("timer", 1), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let work = app.display.work;
+    let compact = app.input_window.rect()?;
+    assert_ne!(compact, work);
+    assert!(compact.left >= work.left && compact.top >= work.top);
+    assert!(compact.right <= work.right && compact.bottom <= work.bottom);
+    assert!(compact.right - compact.left < work.right - work.left);
+    assert!(compact.bottom - compact.top < work.bottom - work.top);
+    // 模拟系统在显示器重排时移动弹窗；轮廓未变也要把输入窗移回原位。
+    app.input_window.position(work)?;
+    app.restore_positions(WM_DISPLAYCHANGE)?;
+    assert_eq!(app.input_window.rect()?, compact);
+    let frame = app.stage.frame();
+    let blob = frame.blobs.iter().find(|b| b.interactive).unwrap();
+    let contour = blob.contour;
+    assert!(
+        OwnedRegion::from_window(app.input_window.0)
+            .contains(app.display.screen(contour.center), app.display)
+    );
+    let away = app.display.screen(Point::new(
+        contour.rect().right() + 80. / app.display.scale,
+        contour.rect().bottom() + 80. / app.display.scale,
+    ));
+    assert!(
+        away.x < compact.left
+            || away.x >= compact.right
+            || away.y < compact.top
+            || away.y >= compact.bottom,
+        "the input window rectangle must not cover unrelated desktop pixels"
+    );
+    // 展开或拖动后矩形仍随实际交互区收紧，不能退回整个工作区。
+    app.stage
+        .handle(Input::Down(contour.center, Gesture::Left), now);
+    app.stage.handle(Input::Up(contour.center), now);
+    settle(&mut app.stage, &mut now);
+    app.draw(false, now)?;
+    let expanded = app.input_window.rect()?;
+    assert_ne!(expanded, work);
+    assert_ne!(expanded, compact);
+    assert!(expanded.right - expanded.left < work.right - work.left);
+    assert!(expanded.bottom - expanded.top < work.bottom - work.top);
+    for blob in app.stage.frame().blobs.iter().filter(|b| b.interactive) {
+        assert!(
+            OwnedRegion::from_window(app.input_window.0)
+                .contains(app.display.screen(blob.contour.center), app.display)
+        );
+    }
     Ok(())
 }
 
@@ -1282,7 +1352,10 @@ fn dpi_monitor_change_keeps_both_desktop_windows_and_moves_only_the_dock() -> Re
             GetWindowRect(app.render_window.0, &mut render)?;
             GetWindowRect(app.input_window.0, &mut input)?;
         }
-        assert_eq!((render, input), bounds);
+        assert_eq!(render, bounds.0);
+        assert_ne!(input, bounds.1);
+        assert!(input.left >= bounds.1.left && input.top >= bounds.1.top);
+        assert!(input.right <= bounds.1.right && input.bottom <= bounds.1.bottom);
         assert!(app.display == display);
         let dock = app.desktop.as_ref().unwrap().dock(display).dock();
         assert!(app.stage.frame().hit(dock).is_some());
@@ -1450,6 +1523,9 @@ fn an_occluded_fullscreen_transition_sleeps_both_hwnds_and_wakes_before_the_firs
     let active = unsafe { GetActiveWindow() };
     app.set_windows_visible(true)?;
     assert_eq!(visible_windows(&app), (true, true));
+    // 第一帧之前即使没有可点击像素，截图工具仍能读到输入窗矩形。
+    let r = app.input_window.rect()?;
+    assert_eq!((r.right - r.left, r.bottom - r.top), (1, 1));
     assert!(
         !hit(&app),
         "a stale input contour became clickable before the first frame"

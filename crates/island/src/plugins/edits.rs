@@ -3,23 +3,179 @@ use super::Runtime;
 use crate::config_writer::ConfigEdit;
 use anyhow::{Context, Result, bail, ensure};
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
-    ReducedMotionPolicy,
+    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{ChannelId, ChannelPolicy, InterruptionLevel, Residency},
-    prefs::{SettingKind, SettingValue, window::ChannelEdit},
+    hotkey::Bindings,
+    prefs::{
+        SettingKind, SettingValue,
+        window::{ChannelEdit, ShortcutSelection},
+    },
     stage::{HidePolicy, WindowMode},
 };
-use island_script::{PluginSpec, dock_position_to_toml, setting_to_toml};
+use island_script::{PluginSpec, dock_position_to_toml, monitor_policy_to_toml, setting_to_toml};
 use island_win::{HotkeyStatus, InputSender};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use toml::Value;
 
-pub(super) fn active_hotkey(status: HotkeyStatus) -> Option<Hotkey> {
-    match status {
-        HotkeyStatus::Registered(key) => Some(key),
-        HotkeyStatus::Conflict { active, .. } => active,
-        HotkeyStatus::Disabled => None,
+fn shortcut_edit(key: &str, next: Option<HotkeyConfig>) -> ConfigEdit {
+    let value = next.map(|c| {
+        if c.enabled {
+            Value::String(c.binding.to_string())
+        } else {
+            Value::Table(toml::Table::from_iter([
+                ("binding".to_owned(), c.binding.to_string().into()),
+                ("enabled".to_owned(), false.into()),
+            ]))
+        }
+    });
+    ConfigEdit::new(&["shortcuts", key], None, value.as_ref())
+}
+
+fn shortcut_edits(
+    original: &Bindings,
+    status: &BTreeMap<Arc<str>, HotkeyStatus>,
+    (key, previous): &ShortcutSelection,
+    next: Option<HotkeyConfig>,
+    replace: Option<ShortcutSelection>,
+) -> Result<Vec<ConfigEdit>> {
+    ensure!(
+        original.get(key) == previous.as_ref(),
+        "快捷键已变更，请重试"
+    );
+    ensure!(next.is_some() || previous.is_some(), "命令未绑定快捷键");
+    let conflict = next.and_then(|c| {
+        let configured = original.iter().map(|(id, c)| (id, Some(*c), None));
+        let active = status.iter().map(|(id, s)| (id, None, s.active()));
+        c.binding
+            .owner(configured.chain(active))
+            .filter(|id| *id != key)
+            .map(|id| (id.clone(), original.get(id).copied()))
+    });
+    ensure!(conflict == replace, "快捷键归属已变更，请重新确认");
+    let mut edits = Vec::new();
+    // 只转移回退键时，不删除原命令另行配置的新键。
+    if let Some((id, Some(old))) = replace
+        && next.is_some_and(|c| c.binding == old.binding)
+    {
+        edits.push(shortcut_edit(&id, None));
     }
+    edits.push(shortcut_edit(key, next));
+    Ok(edits)
+}
+
+#[test]
+fn shortcut_reassignment_commits_host_and_plugin_values_together() -> Result<()> {
+    use super::tests::{isolated_installation, start_runtime};
+    use island_core::{
+        hotkey::{PAUSE, PREFERENCES},
+        stage::Input,
+    };
+    use std::{sync::mpsc, time::Duration};
+    let Some(dir) = isolated_installation()? else {
+        return Ok(());
+    };
+    let file = dir.join("config.toml");
+    std::fs::write(
+        &file,
+        "# 快捷键\n[shortcuts]\n'host.pause' = { binding = 'Ctrl+Alt+T', enabled = false }\n",
+    )?;
+    std::fs::write(
+        dir.join("plugins/timer.lua"),
+        r#"--[[
+==IslandPlugin==
+@id timer
+@name 计时器
+@version 1
+@api 1
+==/IslandPlugin==
+]]
+local act = island.activity {}
+island.on("hide", function() act:finish() end)"#,
+    )?;
+    let (tx, rx) = mpsc::channel();
+    let runtime = start_runtime(move |input| match input {
+        Input::Commands(_, _, targets) => tx.send(targets).is_ok(),
+        _ => true,
+    })?;
+    let targets = rx.recv_timeout(Duration::from_secs(5))?;
+    let plugin = targets.first_key_value().unwrap().0.as_ref();
+    let writer = &runtime.writers.config;
+    let original = island_script::discover(&dir)?.hotkey?;
+    let previous = original[PAUSE];
+    let binding = HotkeyConfig {
+        enabled: true,
+        ..previous
+    };
+    let transfer = shortcut_edits(
+        &original,
+        &BTreeMap::new(),
+        &(plugin.into(), None),
+        Some(binding),
+        Some((PAUSE.into(), Some(previous))),
+    )?;
+    let current = writer.save_shortcuts(transfer.clone(), original.clone())?;
+    assert!(writer.save_shortcuts(transfer, original).is_err());
+    assert!(!current.contains_key(PAUSE));
+    // 插件配置了 Ctrl+Alt+T，但因冲突仍用旧键。仅转让旧键时须保留插件的自定义配置。
+    let fallback = HotkeyConfig {
+        binding: "Ctrl+Alt+M".parse()?,
+        enabled: true,
+    };
+    let status = [(
+        plugin.into(),
+        HotkeyStatus::Conflict {
+            requested: binding.binding,
+            active: Some(fallback.binding),
+        },
+    )]
+    .into();
+    let target = (PREFERENCES.into(), None);
+    let reassign = |replace| shortcut_edits(&current, &status, &target, Some(fallback), replace);
+    assert!(reassign(None).is_err());
+    let transfer = reassign(Some((plugin.into(), Some(binding))))?;
+    let current = writer.save_shortcuts(transfer, current)?;
+    assert_eq!(current[plugin], binding);
+    assert_eq!(current[PREFERENCES], fallback);
+    assert_eq!(island_script::discover(&dir)?.hotkey?, current);
+
+    let disable = vec![shortcut_edit(plugin, Some(previous))];
+    let disabled = writer.save_shortcuts(disable, current.clone())?;
+    let saved = std::fs::read_to_string(&file)?;
+    assert!(saved.contains("# 快捷键"));
+    let keys = island_script::discover(&dir)?.hotkey?;
+    assert!(!keys[plugin].enabled && !keys.contains_key(PAUSE));
+    let clear = vec![shortcut_edit(plugin, None)];
+    assert!(writer.save_shortcuts(clear.clone(), current).is_err());
+    let before = writer.save_shortcuts(clear, disabled)?;
+    assert_eq!(before, Bindings::from([(PREFERENCES.into(), fallback)]));
+    // 模拟预注册成功，转让事务等到写入线程受理时，活动已被撤回。
+    let claim = |key: &str| {
+        shortcut_edits(
+            &before,
+            &BTreeMap::new(),
+            &(key.into(), None),
+            Some(fallback),
+            Some((PREFERENCES.into(), Some(fallback))),
+        )
+    };
+    let stale = claim(plugin)?;
+    assert!(runtime.routes.has_command(plugin));
+    assert!(runtime.routes.send(
+        "timer",
+        island_script::PluginEvent::Custom {
+            name: "hide".into(),
+            payload: None,
+        }
+    ));
+    assert!(rx.recv_timeout(Duration::from_secs(5))?.is_empty());
+    let error = writer.save_shortcuts(stale, before.clone()).unwrap_err();
+    assert!(error.to_string().contains("活动暂未发布"));
+    let removed = claim("timer.removed@test")?;
+    assert!(writer.save_shortcuts(removed, before.clone()).is_err());
+    assert_eq!(island_script::discover(&dir)?.hotkey?, before);
+
+    runtime.supervisor.shutdown()?;
+    Ok(())
 }
 
 fn local_plugin_key(path: &Path) -> String {
@@ -318,12 +474,11 @@ impl Runtime {
     }
 
     pub(super) fn monitor(&self, policy: MonitorPolicy) -> Result<()> {
-        let value = match policy {
-            MonitorPolicy::Primary => "primary",
-            MonitorPolicy::Cursor => "cursor",
-            MonitorPolicy::Foreground => "foreground",
-        };
-        self.submit(vec![edit(&["monitor_policy"], "cursor", value)])
+        self.submit(vec![edit(
+            &["monitor_policy"],
+            "cursor",
+            monitor_policy_to_toml(policy),
+        )])
     }
 
     pub(super) fn dock_position(&self, position: DockPosition) -> Result<()> {
@@ -352,27 +507,36 @@ impl Runtime {
         self.submit(vec![edit(&["reduced_motion"], "system", value)])
     }
 
-    pub(super) fn hotkey(&self, ui: &InputSender, next: HotkeyConfig) -> Result<()> {
+    pub(super) fn hotkey(
+        &self,
+        ui: &InputSender,
+        target: ShortcutSelection,
+        next: Option<HotkeyConfig>,
+        replace: Option<ShortcutSelection>,
+    ) -> Result<()> {
         self.writable()?;
-        let previous = active_hotkey(ui.hotkey_status());
-        if matches!(ui.apply_hotkey(next)?, HotkeyStatus::Conflict { .. }) {
+        let config = &self.writers.config;
+        let original = island_script::bindings_from_overrides(&config.overrides()?)
+            .map_err(anyhow::Error::msg)?;
+        let edits = shortcut_edits(&original, &ui.hotkey_status(), &target, next, replace)?;
+        if let Some(config) = next.filter(|c| c.enabled)
+            && matches!(
+                ui.reserve_hotkey(target.0, config.binding)?,
+                HotkeyStatus::Conflict { .. }
+            )
+        {
             // 注册状态订阅已把冲突交给录制器原地提示，不提交也不重复弹出全局错误。
             return Ok(());
         }
-        // 先握手再写入。注册成功到提交之间若配置被锁定，回退到之前实际持有的键。
-        self.submit(vec![
-            edit(&["hotkey_enabled"], true, next.enabled),
-            edit(
-                &["hotkey"],
-                HotkeyConfig::default().binding.to_string(),
-                next.binding.to_string(),
-            ),
-        ])
-        .inspect_err(|_| {
-            let _ = ui.apply_hotkey(HotkeyConfig {
-                enabled: previous.is_some(),
-                binding: previous.unwrap_or_default(),
-            });
-        })
+        // 只交接实际写入的绑定；写盘失败撤销预注册并按最新配置重扫。
+        let result = match config.save_shortcuts(edits, original) {
+            Ok(saved) => ui.finish_hotkeys(Some(saved)).map_err(Into::into),
+            Err(error) => {
+                ui.finish_hotkeys(None)?;
+                Err(error)
+            }
+        };
+        self.supervisor.refresh_preferences();
+        result
     }
 }

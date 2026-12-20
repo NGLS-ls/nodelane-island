@@ -54,17 +54,25 @@ fn sharp_edges_match_input(d: &Desktop, image: &Pixels) -> Result<()> {
         d.stage.frame(),
         Some(contour),
         None,
-        None,
     )?;
     // SAFETY: USER32 copies the window region into our temporary HRGN. All
     // membership queries are in client pixels and the copy is released here.
     let edges = unsafe {
+        let mut window_rect = RECT::default();
+        GetWindowRect(input.0, &mut window_rect)?;
         let copy = CreateRectRgn(0, 0, 0, 0);
         assert!(!copy.is_invalid());
         let result = GetWindowRgn(input.0, copy);
         let edges = outside.map(|(x, y, dx, dy)| {
             (0..=2)
-                .find(|&n| PtInRegion(copy, x + n * dx, y + n * dy).as_bool())
+                .find(|&n| {
+                    PtInRegion(
+                        copy,
+                        x + n * dx - window_rect.left,
+                        y + n * dy - window_rect.top,
+                    )
+                    .as_bool()
+                })
                 .map(|n| (x + n * dx, y + n * dy, dx, dy))
         });
         let _ = DeleteObject(copy.into());

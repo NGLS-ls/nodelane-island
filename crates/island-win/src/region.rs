@@ -1,7 +1,7 @@
 use crate::native::{Desktop, Display, Projection, Window};
 use island_core::{
     geometry::{Contour, Point},
-    scene::{Anchor, BlobId, Cluster, Frame, MAX_CLUSTER_BLOBS},
+    scene::{Anchor, Cluster, Frame, MAX_CLUSTER_BLOBS},
     view::Rect,
 };
 use std::mem::ManuallyDrop;
@@ -33,7 +33,7 @@ impl Drop for Region {
 
 #[derive(Default, PartialEq)]
 struct Shape {
-    members: [Option<Contour>; MAX_CLUSTER_BLOBS],
+    members: [Option<(Contour, Option<Rect>)>; MAX_CLUSTER_BLOBS],
     links: [Option<(u8, u8, f32)>; MAX_CLUSTER_BLOBS - 1],
 }
 
@@ -54,7 +54,7 @@ impl Shape {
         for (slot, &i) in c.blobs().iter().enumerate() {
             let b = &f.blobs[i];
             if b.interactive {
-                s.members[slot] = Some(b.contour);
+                s.members[slot] = Some((b.contour, b.taskbar_slot));
             }
         }
         for (slot, e) in c.hit_folds(&f.blobs).enumerate() {
@@ -68,12 +68,17 @@ impl Shape {
         let mut bounds = [RECT::default(); MAX_CLUSTER_BLOBS];
         let (mut left, mut right) = (f32::NEG_INFINITY, f32::INFINITY);
         for (i, &member) in self.members.iter().enumerate() {
-            let Some(c) = member else { continue };
+            let Some((c, slot)) = member else { continue };
             let r = c.rect();
             bounds[i] = client_rect(d, r);
             left = left.max(r.x + c.blob.radius);
             right = right.min(r.right() - c.blob.radius);
-            contour_rows(d, c, rows);
+            // 只放开任务栏内胶囊本体的实测空隙，液桥和展开体仍裁到工作区。
+            let mut projection = d;
+            if let Some(slot) = slot {
+                projection.clip = Some(client_rect(d, slot));
+            }
+            contour_rows(projection, c, rows);
         }
         // 锚点与展开体的平直段有公共横坐标时，每行的各距离场及 smooth-min
         // 都从该处向两侧单调递增，可以二分找边界，避免逐帧逐像素算整片液桥。
@@ -195,11 +200,22 @@ fn merge_rows(rows: &mut Vec<RECT>) {
     });
 }
 
-fn scan_region(rows: &[RECT]) -> Result<Region> {
-    // Build the complete scanline data with one GDI call using reusable aligned storage.
-    thread_local! {static DATA:std::cell::RefCell<Vec<RECT>>=const {std::cell::RefCell::new(Vec::new())};}
+// 同一次合并产出客户区命中区域和相对工作区的窗口矩形。
+fn scan_region(rows: &[RECT]) -> Result<(Region, RECT)> {
+    thread_local! {
+        static DATA: std::cell::RefCell<Vec<RECT>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     if rows.is_empty() {
-        return Region::new(RECT::default());
+        // 首帧前和退场时仍可能显示输入窗，保留 1×1 的空窗且不拦截点击。
+        let empty = RECT::default();
+        return Ok((
+            Region::new(empty)?,
+            RECT {
+                right: 1,
+                bottom: 1,
+                ..empty
+            },
+        ));
     }
     DATA.with_borrow_mut(|data| {
         const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<RECT>();
@@ -230,22 +246,37 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
                 data.extend_from_slice(row);
             }
         }
-        let rows = &data[HEADER..];
+        let rows = &mut data[HEADER..];
+        // RGNDATA 要求各带自上而下，同一带内的区间从左到右且互不重叠。
+        debug_assert!(rows.windows(2).all(|p| {
+            p[0].bottom <= p[1].top
+                || p[0].top == p[1].top && p[0].bottom == p[1].bottom && p[0].right <= p[1].left
+        }));
         let mut bounds = rows[0];
         for r in &rows[1..] {
             bounds.left = bounds.left.min(r.left);
             bounds.right = bounds.right.max(r.right);
             bounds.bottom = bounds.bottom.max(r.bottom);
         }
-        // SAFETY: Header and sorted non-overlapping scanline runs are contiguous
-        // and aligned. ExtCreateRegion copies the data before this borrow ends.
+        // 只平移压缩后的矩形，保留工作区坐标的扫描行供下一帧去重。
+        for r in rows.iter_mut() {
+            r.left -= bounds.left;
+            r.right -= bounds.left;
+            r.top -= bounds.top;
+            r.bottom -= bounds.top;
+        }
+        // SAFETY: 头部与有序互斥的矩形连续且对齐，ExtCreateRegion 在本次借用内复制数据。
         unsafe {
             let header = RGNDATAHEADER {
                 dwSize: size_of::<RGNDATAHEADER>() as u32,
                 iType: RDH_RECTANGLES,
                 nCount: rows.len() as u32,
                 nRgnSize: size_of_val(rows) as u32,
-                rcBound: bounds,
+                rcBound: RECT {
+                    right: bounds.right - bounds.left,
+                    bottom: bounds.bottom - bounds.top,
+                    ..Default::default()
+                },
             };
             data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
             let r = ExtCreateRegion(
@@ -256,7 +287,7 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
             if r.is_invalid() {
                 Err(Error::from_thread())
             } else {
-                Ok(Region(r))
+                Ok((Region(r), bounds))
             }
         }
     })
@@ -266,22 +297,25 @@ fn scan_region(rows: &[RECT]) -> Result<Region> {
 pub(crate) struct InputRegion {
     parts: Vec<(Shape, Vec<RECT>)>,
     rows: Vec<RECT>,
-    installed: Option<Vec<RECT>>,
+    installed: Vec<RECT>,
+    target: Option<RECT>,
     menu: Option<Contour>,
-    slot: Option<Rect>,
     top_slot: Option<Rect>,
 }
 
 impl InputRegion {
+    pub fn window_rect(&self) -> Option<RECT> {
+        self.target
+    }
+
     pub fn has_menu(&self) -> bool {
         self.menu.is_some()
     }
 
     pub fn update(&mut self, window: &Window, d: Display, frame: &Frame) -> Result<bool> {
-        self.update_with_menu(window, d, None, frame, None, None, None)
+        self.update_with_menu(window, d, None, frame, None, None)
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub fn update_with_menu(
         &mut self,
         window: &Window,
@@ -289,14 +323,12 @@ impl InputRegion {
         desktop: Option<&Desktop>,
         frame: &Frame,
         menu: Option<Contour>,
-        slot: Option<Rect>,
         top_slot: Option<Rect>,
     ) -> Result<bool> {
         let project =
             |x| desktop.map_or_else(|| Projection::input(d), |desk| desk.project(x, true));
-        let mut changed = self.installed.is_none()
+        let mut changed = self.target.is_none()
             || self.menu != menu
-            || self.slot != slot
             || self.top_slot != top_slot
             || self.parts.len() != frame.clusters.len();
         self.parts
@@ -313,7 +345,6 @@ impl InputRegion {
             return Ok(false);
         }
         self.menu = menu;
-        self.slot = slot;
         self.top_slot = top_slot;
         self.rows.clear();
         for (_, part) in &self.parts {
@@ -321,17 +352,6 @@ impl InputRegion {
         }
         if let Some(c) = menu {
             contour_rows(project(c.center.x), c, &mut self.rows);
-        }
-        // 只有停靠区本体能越过工作区，液桥、展开体和拖动中的其他胶囊不能拦截任务栏。
-        if let Some(slot) = slot
-            && let Some(b) = frame
-                .blobs
-                .iter()
-                .find(|b| b.interactive && b.id == BlobId::Anchor(Anchor::Dock))
-        {
-            let mut d = project(slot.midpoint().x);
-            d.clip = Some(client_rect(d, slot));
-            contour_rows(d, b.contour, &mut self.rows);
         }
         if let Some(top) = top_slot {
             let mut d = project(top.midpoint().x);
@@ -343,19 +363,30 @@ impl InputRegion {
             }
         }
         merge_rows(&mut self.rows);
-        // 亚像素变化、重叠或簇重排都可能不改变最终像素；避免 USER32 重算鼠标归属。
-        if self.installed.as_ref() == Some(&self.rows) {
+        // 亚像素变化、重叠或簇重排都可能不改变最终像素。
+        if self.target.is_some() && self.installed == self.rows {
             return Ok(false);
         }
-        let mut previous = self.installed.take().unwrap_or_default();
-        let region = scan_region(&self.rows)?;
+        // 截图工具按窗口矩形识别目标。安装失败时清空缓存标记，让下一帧重试。
+        let previous = self.target.take();
+        let (region, bounds) = scan_region(&self.rows)?;
+        let base = desktop.map_or(d.work, |desk| desk.input);
+        let target = RECT {
+            left: base.left + bounds.left,
+            top: base.top + bounds.top,
+            right: base.left + bounds.right,
+            bottom: base.top + bounds.bottom,
+        };
+        if previous != Some(target) {
+            window.position(target)?;
+        }
         // SAFETY: USER32 takes ownership of this unique HRGN only on success.
         if unsafe { SetWindowRgn(window.0, Some(region.0), false) } == 0 {
             return Err(Error::from_thread());
         }
         let _transferred = ManuallyDrop::new(region);
-        std::mem::swap(&mut self.rows, &mut previous);
-        self.installed = Some(previous);
+        std::mem::swap(&mut self.rows, &mut self.installed);
+        self.target = Some(target);
         Ok(true)
     }
 }
@@ -397,7 +428,8 @@ mod tests {
                 (3, 5, 3, 4)
             ]
         );
-        let region = scan_region(&rows)?;
+        let (region, bounds) = scan_region(&rows)?;
+        assert_eq!(bounds, area);
         for y in 0..area.bottom {
             for x in 0..5 {
                 // SAFETY: The test owns the live HRGN and queries its client pixel coordinates.

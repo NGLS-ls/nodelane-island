@@ -14,7 +14,7 @@ use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{DirectWrite::*, Dwm::DwmFlush, Dxgi::Common::*},
-        UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT},
+        UI::WindowsAndMessaging::{GetWindowRect, WS_EX_LAYERED, WS_EX_TRANSPARENT},
     },
     core::w,
 };
@@ -903,10 +903,12 @@ fn detached_liquid_bridge_matches_hit_region_and_shader_then_fuses_at_the_drop_s
     // SAFETY: GetWindowRgn returns an independent copy into the owned HRGN.
     // Read our pixel's membership before deleting that copy.
     let in_region = unsafe {
+        let mut window_rect = RECT::default();
+        GetWindowRect(input.0, &mut window_rect)?;
         let copy = CreateRectRgn(0, 0, 0, 0);
         assert!(!copy.is_invalid());
         let result = GetWindowRgn(input.0, copy);
-        let hit = PtInRegion(copy, px, py).as_bool();
+        let hit = PtInRegion(copy, px - window_rect.left, py - window_rect.top).as_bool();
         let _ = DeleteObject(copy.into());
         assert_ne!(result, RGN_ERROR);
         hit

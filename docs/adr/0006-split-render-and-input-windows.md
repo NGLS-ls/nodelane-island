@@ -2,7 +2,7 @@
 
 Phase 0 采用方案 A。渲染窗口使用 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT`，与输入窗口分离。两个窗口均为置顶、不激活的工具窗口，响应 `MA_NOACTIVATE`。窗口范围与各屏裁切见 [ADR-0010](0010-seamless-multi-segment-fusion.md)。
 
-矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。
+矩形输入窗会截获端帽外角的点击。方案 A 用 `ExtCreateRegion` 和 `SetWindowRgn` 安装 SDF 内部的像素行，按物理像素中心取样。core 用同一 `L_n` 场的 `d ≤ 0` 判定悬停、按下和松开。输入窗的窗口矩形本身只包住当帧所有可交互像素行的外接矩形，并随展开、拖动、收起和任务栏空隙变化收紧；逻辑坐标仍以工作区为基准。部分截图工具按窗口矩形而非 `HRGN` 识别窗口，若输入窗保留整个工作区大小，即使像素全部点击穿透也会被当成整屏窗口。
 
 [正文编辑框](../plugin-api/views/content.md#正文编辑框)只在用户激活后借用输入窗焦点。设置 `autofocus` 时，点击或键盘展开授权一次，正文可交互后兑现，悬停和插件刷新不授权。`WS_EX_NOREDIRECTIONBITMAP` 下普通 GDI 子窗口没有可见表面，故使用 `WS_CHILD | WS_EX_LAYERED` 的单行或多行 `EDIT`，按正文实时位置和 DPI 布局，受输入窗区域裁剪。宿主与桌面测试进程均声明 Windows 10 兼容性，以启用分层子窗口。输入法上下文仅从两个顶层窗解除，子窗口保留系统输入法、选区和撤销栈。
 

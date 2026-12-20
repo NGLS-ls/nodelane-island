@@ -2,6 +2,7 @@ mod compat;
 mod desktop;
 pub use compat::FONTS;
 pub(crate) use compat::{CLOCK, wait_for_frame};
+pub use desktop::attached_monitors;
 pub(crate) use desktop::{Desktop, Projection};
 use island_core::{
     IslandScale,
@@ -280,6 +281,13 @@ impl Window {
         };
         // SAFETY: 只设置本线程持有的顶层窗口的显示亲和性。
         unsafe { SetWindowDisplayAffinity(self.0, affinity) }
+    }
+
+    pub fn rect(&self) -> Result<RECT> {
+        let mut rect = RECT::default();
+        // SAFETY: The HWND belongs to this UI thread and RECT is writable stack storage.
+        unsafe { GetWindowRect(self.0, &mut rect)? };
+        Ok(rect)
     }
 
     pub fn position(&self, r: RECT) -> Result<()> {

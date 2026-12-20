@@ -19,6 +19,7 @@ windows-numerics = "0.3.1"
 # UI Automation 的 implement 宏需要显式引用 windows 已使用的同版 windows-core。
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = [
+    "Win32_Devices_Display",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Globalization",

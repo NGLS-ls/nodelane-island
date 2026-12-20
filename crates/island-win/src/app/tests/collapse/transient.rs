@@ -230,11 +230,14 @@ fn transient_pins_dock_across_attached_displays_and_recovers_after_unplug() -> R
                 assert!(w.display == d && w.target == target);
                 assert!(!app.surfaces().any(App::needs_clock));
                 let mut actual = RECT::default();
-                for (hwnd, expected) in [(w.input_window.0, d.work), (w.render_window.0, d.rect)] {
-                    // SAFETY: Both HWNDs belong to this private desktop's UI thread.
-                    unsafe { GetWindowRect(hwnd, &mut actual)? };
-                    assert_eq!(actual, expected);
-                }
+                // SAFETY: Both HWNDs belong to this private desktop's UI thread.
+                unsafe { GetWindowRect(w.render_window.0, &mut actual)? };
+                assert_eq!(actual, d.rect);
+                // SAFETY: Same as above. The input window is tight around its contours.
+                unsafe { GetWindowRect(w.input_window.0, &mut actual)? };
+                assert_ne!(actual, d.work);
+                assert!(actual.left >= d.work.left && actual.top >= d.work.top);
+                assert!(actual.right <= d.work.right && actual.bottom <= d.work.bottom);
                 click(app, center, now);
                 let before = draw(app, &mut now)?;
                 CURSOR.set(Some(Some(POINT::default())));

@@ -1,5 +1,28 @@
-//! Validated keyboard navigation shortcut. Platform registration belongs to the window host.
-use std::{fmt, str::FromStr};
+//! 命令与全局快捷键。组合键由宿主校验，平台注册只在窗口线程进行。
+use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
+
+pub const PREFERENCES: &str = "host.preferences";
+pub const PAUSE: &str = "host.pause";
+pub const HOST_COMMANDS: [(&str, &str); 2] =
+    [(PREFERENCES, "打开插件与偏好"), (PAUSE, "暂停或恢复显示")];
+
+/// 只传递可执行的目标。界面布局、所用的 View 和临时岛的发布身份不参与绑定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandTarget {
+    Action(Arc<str>),
+    Activity(Arc<str>),
+}
+
+pub type CommandTargets = BTreeMap<Arc<str>, CommandTarget>;
+
+/// 自动入口在来源后附带活动 ID；名为 activity 的自定义操作没有斜杠。
+pub fn activity_binding(key: &str) -> Option<(&str, &str)> {
+    let (plugin, rest) = key.split_once(".activity@")?;
+    let (_, id) = rest.split_once('/')?;
+    Some((plugin, id))
+}
+
+pub type Bindings = BTreeMap<Arc<str>, HotkeyConfig>;
 
 // RegisterHotKey modifier bits and virtual-key codes, without a platform dependency.
 const ALT: u8 = 0x01;
@@ -14,22 +37,30 @@ const DOWN: u8 = 0x28;
 const F1: u8 = 0x70;
 const F24: u8 = F1 + 23;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hotkey {
     modifiers: u8,
     key: u8,
 }
 
-impl Default for Hotkey {
-    fn default() -> Self {
-        Self {
-            modifiers: WIN | ALT,
-            key: b'I',
-        }
-    }
-}
-
 impl Hotkey {
+    /// 录制和写盘共用同一归属规则。停用或离线的配置仍占键，只有无配置时才看冲突后保留的旧键。
+    pub fn owner<T>(
+        self,
+        rows: impl IntoIterator<Item = (T, Option<HotkeyConfig>, Option<Hotkey>)>,
+    ) -> Option<T> {
+        let mut fallback = None;
+        for (owner, config, active) in rows {
+            if config.is_some_and(|c| c.binding == self) {
+                return Some(owner);
+            }
+            if active == Some(self) {
+                fallback = Some(owner);
+            }
+        }
+        fallback
+    }
+
     /// Win32 MOD_* bits. Repeat handling is up to the registration owner.
     pub const fn modifiers(self) -> u32 {
         self.modifiers as u32
@@ -45,15 +76,6 @@ impl Hotkey {
 pub struct HotkeyConfig {
     pub enabled: bool,
     pub binding: Hotkey,
-}
-
-impl Default for HotkeyConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            binding: Hotkey::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,11 +180,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn configured_owner_precedes_a_retained_registration() {
+        let key = "Ctrl+K".parse::<Hotkey>().unwrap();
+        let disabled = HotkeyConfig {
+            enabled: false,
+            binding: key,
+        };
+        let retained = ("old", None, Some(key));
+        let configured = ("new", Some(disabled), None);
+        assert_eq!(key.owner([retained]), Some("old"));
+        for rows in [[retained, configured], [configured, retained]] {
+            assert_eq!(key.owner(rows), Some("new"));
+        }
+    }
+
+    #[test]
     fn bindings_round_trip_and_expose_registration_codes() {
-        assert_eq!(
-            HotkeyConfig::default().binding,
-            "Win+Alt+I".parse().unwrap()
-        );
         for (s, label, modifiers, vk) in [
             ("  Alt + wIn + i  ", "Win+Alt+I", 9, 0x49),
             ("Shift+Ctrl+9", "Ctrl+Shift+9", 6, 0x39),

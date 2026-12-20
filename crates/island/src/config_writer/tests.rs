@@ -853,6 +853,60 @@ fn a_later_valid_value_cannot_publish_half_an_obsolete_batch_and_io_is_retryable
 }
 
 #[test]
+fn failed_shortcut_transfer_can_be_repaired_without_replaying_the_old_confirmation() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.config();
+    let writer = ConfigWriter::start(path.clone(), thresholds, |_, _| {}, |e| panic!("{e:#}"))?;
+    let read = || -> Result<_> {
+        Ok(island_script::bindings_from_overrides(&writer.overrides()?).unwrap())
+    };
+    fs::write(&path, "[shortcuts]\n'host.pause'='Ctrl+Alt+P'\n")?;
+    let original = read()?;
+    let transfer = vec![
+        ConfigEdit::new(&["shortcuts", "host.pause"], None, None),
+        ConfigEdit::new(
+            &["shortcuts", "host.preferences"],
+            None,
+            Some(&"Ctrl+Alt+P".into()),
+        ),
+    ];
+    writer.submit(vec![ConfigEdit::new(
+        &["auto_hide_dock"],
+        None,
+        Some(&true.into()),
+    )])?;
+    fs::write(
+        &path,
+        "hotkey='Ctrl+Alt+P'\n[shortcuts]\n'host.pause'='Ctrl+Alt+T'\n'other.action@test'='Alt+Ctrl+P'\n",
+    )?;
+    assert!(writer.save_shortcuts(transfer.clone(), original).is_err());
+    let current = read()?;
+    assert!(writer.save_shortcuts(transfer, current.clone()).is_err());
+    let clear = vec![ConfigEdit::new(&["shortcuts", "host.pause"], None, None)];
+    // 文件被占用时也不能留下等待稍后重放的转让或清除。
+    let lock = File::options().read(true).share_mode(1).open(&path)?;
+    assert!(
+        writer
+            .save_shortcuts(clear.clone(), current.clone())
+            .is_err()
+    );
+    assert_eq!(read()?, current);
+    drop(lock);
+    let repaired = writer.save_shortcuts(clear, current)?;
+    assert!(!repaired.contains_key("host.pause"));
+    writer.flush()?;
+    let saved: Table = fs::read_to_string(&path)?.parse()?;
+    assert_eq!(saved["auto_hide_dock"], true.into());
+    assert_eq!(saved["hotkey"].as_str(), Some("Ctrl+Alt+P"));
+    assert_eq!(
+        island_script::bindings_from_overrides(&saved).unwrap(),
+        repaired
+    );
+    assert_eq!(repaired.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn external_conflict_preserves_cross_plugin_transaction_while_independent_edits_commit()
 -> Result<()> {
     let f = Fixture::new()?;

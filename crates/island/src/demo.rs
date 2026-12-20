@@ -833,7 +833,6 @@ fn run_demo(
     events: Weak<mpsc::SyncSender<StageEvent>>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    out.send(Input::Hotkey(Default::default()))?;
     if !fixture {
         out.send(Input::AvoidCloseButtons(true))?;
     }

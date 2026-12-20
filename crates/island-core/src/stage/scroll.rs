@@ -39,20 +39,6 @@ impl Target {
 }
 
 impl Track {
-    pub(super) fn autofocus(&self, arbiter: &Arbiter) -> Option<Hit> {
-        let Owner::Activity(id) = &self.owner else {
-            return None;
-        };
-        (self.item.paint.editor()?.autofocus && arbiter.activity_live(id)).then(|| Hit {
-            blob: self.blob,
-            owner: Some(self.owner.clone()),
-            button: Some((self.item.id.clone(), self.item.path.clone())),
-            toggle: None,
-            slider: None,
-            blocked: false,
-        })
-    }
-
     fn run(&self) -> &ScrollRun {
         let Paint::ScrollText(run) = &self.item.paint else {
             unreachable!("滚动状态只借用正文图元")
@@ -92,6 +78,32 @@ impl Track {
 }
 
 impl<M: TextMeasurer> Stage<M> {
+    // 排队恢复时正文轨道尚未生成，先从目标布局锁定文档及代次，实际获焦仍须通过实时命中。
+    pub(super) fn autofocus(&mut self) -> Option<Hit> {
+        let owner = self.arbiter.decision().expanded.clone()?;
+        let Owner::Activity(id) = &owner else {
+            return None;
+        };
+        if !self.arbiter.activity_live(id) {
+            return None;
+        }
+        let anchor = self.anchor_for(id)?;
+        let size = self.arbiter.activity(id)?.views.expanded.size;
+        let layout = self.layout(&owner, Form::Expanded(size), None);
+        let item = layout
+            .primitives
+            .iter()
+            .find(|p| p.paint.editor().is_some_and(|e| e.autofocus))?;
+        Some(Hit {
+            blob: BlobId::Expanded(anchor),
+            owner: Some(owner),
+            button: Some((item.id.clone(), item.path.clone())),
+            toggle: None,
+            slider: None,
+            blocked: false,
+        })
+    }
+
     pub fn editing(&self) -> bool {
         self.editor.is_some()
     }
@@ -145,14 +157,10 @@ impl<M: TextMeasurer> Stage<M> {
     pub(super) fn sync_scroll(&mut self, mut old: Option<Bookmark>) {
         let pending = self.pending_scroll.take();
         let Some(s) = self.content.scroll() else {
-            self.pending_editor = None;
             self.scroll_drag = None;
             self.bookmark = None;
             return;
         };
-        if self.pending_editor.is_some() && self.pending_editor != s.autofocus(&self.arbiter) {
-            self.pending_editor = None;
-        }
         // 连续切换或重排时保留原文位置，不能把临时显示的首屏存成书签。
         if let Some(b) = &mut old
             && let Some(anchor @ Target::Anchor { .. }) = pending.as_ref().map(|p| p.target)

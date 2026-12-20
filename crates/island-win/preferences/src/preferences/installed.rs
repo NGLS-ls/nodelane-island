@@ -150,8 +150,11 @@ impl Panel {
                 body = body.child(group(c).child(setting(c, label, Some(description), switch)));
             }
         }
+        let shortcuts = self.plugin_shortcuts(plugin, cx);
         if let Some(session) = session.filter(|_| !tabs.is_empty()) {
-            return body.child(self.business(plugin, session, selected, width, w, cx));
+            return body
+                .child(self.business(plugin, session, selected, width, w, cx))
+                .children(shortcuts);
         }
         // 首次挂载失败仍可改 Header 声明的设置；停用和隔离时不等待动态页。
         if plugin.health.running()
@@ -161,12 +164,14 @@ impl Panel {
         {
             body.child(caption(c, "正在加载插件设置…"))
         } else if plugin.schema.is_empty() {
-            body.when(plugin.notification_sources.is_empty(), |d| {
-                d.child(empty(c, "\u{e713}", "此插件没有可调整的设置"))
-            })
+            body.when(
+                plugin.notification_sources.is_empty() && shortcuts.is_none(),
+                |d| d.child(empty(c, "\u{e713}", "此插件没有可调整的设置")),
+            )
         } else {
             body.child(self.settings(plugin, w, cx))
         }
+        .children(shortcuts)
     }
 
     fn installed_identity(&self, plugin: &Plugin, cx: &Context<Self>) -> Div {

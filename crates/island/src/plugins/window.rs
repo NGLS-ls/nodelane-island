@@ -95,8 +95,8 @@ impl Backend for Unavailable {
         Vec::new()
     }
 
-    fn monitor_point(&self) -> Option<(i32, i32)> {
-        Some(self.controls.ui.monitor_point())
+    fn ui(&self) -> Option<&island_win::InputSender> {
+        Some(&self.controls.ui)
     }
 }
 
@@ -137,6 +137,8 @@ struct Window {
     runtime: Arc<Runtime>,
     diagnostics: DiagnosticsSubscription,
     _hotkey: Box<dyn Send>,
+    _displays: Box<dyn Send>,
+    display_generation: u64,
     state: Snapshot,
     selected: Option<Arc<str>>,
     inspecting: bool,
@@ -152,6 +154,10 @@ impl Window {
     fn connect(controls: Arc<tray::Tray>, runtime: Arc<Runtime>) -> Result<Self> {
         let routes = runtime.routes.clone();
         let diagnostics = routes.subscribe_diagnostics()?;
+        let display_routes = routes.clone();
+        let displays = controls
+            .ui
+            .subscribe_displays(move || display_routes.notify_diagnostics());
         let hotkey = controls
             .ui
             .subscribe_hotkey(move || routes.notify_diagnostics());
@@ -164,6 +170,8 @@ impl Window {
             runtime,
             diagnostics,
             _hotkey: Box::new(hotkey),
+            _displays: Box::new(displays),
+            display_generation: 0,
             selected: None,
             inspecting: false,
             generation: None,
@@ -304,7 +312,11 @@ impl Window {
                 autostart::set_enabled(enabled).context("更改开机自动启动失败")?;
                 self.state.environment.autostart = enabled;
             }
-            Command::Hotkey(config) => runtime.hotkey(&self.controls.ui, config)?,
+            Command::Hotkey {
+                target,
+                next,
+                replace,
+            } => runtime.hotkey(&self.controls.ui, target, next, replace)?,
             Command::Open(open) => {
                 let mut local_sources: Vec<PathBuf> = self
                     .state
@@ -380,7 +392,7 @@ impl Backend for Window {
         handles
     }
 
-    fn monitor_point(&self) -> Option<(i32, i32)> {
-        Some(self.controls.ui.monitor_point())
+    fn ui(&self) -> Option<&island_win::InputSender> {
+        Some(&self.controls.ui)
     }
 }

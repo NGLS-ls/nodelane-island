@@ -5,8 +5,9 @@ use crate::{
     mailbox::{event, signal},
 };
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     activity::{DetachedGroup, HostCommand, Residency},
+    hotkey::{Bindings, CommandTarget, CommandTargets},
     prefs::{PluginHealth, window::Activity},
 };
 use std::{
@@ -51,6 +52,7 @@ pub struct PluginDiagnostics {
     pub settings_revision: u64,
     pub capabilities: PrefsCapabilities,
     pub activities: Vec<Activity>,
+    pub commands: Arc<CommandTargets>,
     pub recent_log: Vec<PluginLogEntry>,
     /// Last observed default, including the previous session. None means not yet observed.
     pub reported_priority: Option<u8>,
@@ -84,7 +86,7 @@ pub struct GlobalPreferences {
     pub minimal_threshold: MinimalThreshold,
     pub reduced_motion: ReducedMotionPolicy,
     pub hide_policy: island_core::stage::HidePolicy,
-    pub hotkey: HotkeyConfig,
+    pub hotkey: Bindings,
     pub hotkey_error: Option<ConfigDiagnostic>,
     /// 路由错误不代表插件加载失败，不应阻止清理失效的 Placement。
     pub notification_error_line: Option<usize>,
@@ -104,7 +106,7 @@ impl Default for GlobalPreferences {
             minimal_threshold: MinimalThreshold::default(),
             reduced_motion: ReducedMotionPolicy::default(),
             hide_policy: island_core::stage::HidePolicy::default(),
-            hotkey: HotkeyConfig::default(),
+            hotkey: Bindings::default(),
             hotkey_error: None,
             notification_error_line: None,
             local_plugins: Vec::new(),
@@ -210,30 +212,66 @@ pub(crate) struct Observations {
     pub settings_revision: AtomicU64,
     pub watchdog_hits: AtomicU64,
     pub fatal: OnceLock<Arc<str>>,
-    activities: Mutex<BTreeMap<Arc<str>, Arc<str>>>,
+    published: Mutex<Published>,
 }
 
 impl Observations {
-    pub fn published(&self, command: &HostCommand) -> bool {
-        match command {
-            // 仅内容刷新不改变运行态，避免时钟等连续更新反复唤醒偏好窗口。
-            HostCommand::Upsert(a) => {
-                self.activities
-                    .lock()
-                    .expect("published Activities")
-                    .insert(a.id.id.clone(), a.channel.clone())
-                    .as_ref()
-                    != Some(&a.channel)
-            }
-            HostCommand::End(id) => self
-                .activities
-                .lock()
-                .expect("published Activities")
-                .remove(&id.id)
-                .is_some(),
-            _ => false,
-        }
+    pub fn published(&self) -> std::sync::MutexGuard<'_, Published> {
+        self.published.lock().expect("published Activities")
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Published {
+    activities: BTreeMap<Arc<str>, Arc<str>>,
+    prefix: Option<String>,
+    pub commands: Arc<CommandTargets>,
+}
+
+impl Published {
+    pub fn enable_commands(&mut self, prefix: String, actions: &[crate::PluginCommand]) {
+        // 顶层可能先发布活动再报错，成功后才一次性开放已有活动和自定义操作。
+        let targets = Arc::make_mut(&mut self.commands);
+        for action in actions {
+            targets.insert(action.key.clone(), CommandTarget::Action(action.id.clone()));
+        }
+        for id in self.activities.keys() {
+            targets.insert(
+                activity_key(&prefix, id),
+                CommandTarget::Activity(id.clone()),
+            );
+        }
+        self.prefix = Some(prefix);
+    }
+
+    pub fn update(&mut self, command: &HostCommand) -> bool {
+        let (id, live) = match command {
+            HostCommand::Upsert(a) => {
+                // 内容刷新不重建路由；换渠道只需刷新诊断。
+                if let Some(previous) = self.activities.insert(a.id.id.clone(), a.channel.clone()) {
+                    return previous != a.channel;
+                }
+                (&a.id.id, true)
+            }
+            HostCommand::End(id) if self.activities.remove(&id.id).is_some() => (&id.id, false),
+            _ => return false,
+        };
+        if let Some(prefix) = &self.prefix {
+            let key = activity_key(prefix, id);
+            let targets = Arc::make_mut(&mut self.commands);
+            if live {
+                targets.insert(key, CommandTarget::Activity(id.clone()));
+            } else {
+                targets.remove(&key);
+            }
+        }
+        true
+    }
+}
+
+fn activity_key(prefix: &str, id: &str) -> Arc<str> {
+    // 已有 Activity ID 可含控制字符；转义后写入单行配置，保留原 ID 用于路由。
+    format!("{prefix}{}", id.escape_debug()).into()
 }
 
 #[derive(Clone)]
@@ -366,8 +404,8 @@ impl Diagnostics {
             hotkey: found
                 .hotkey
                 .as_ref()
-                .copied()
-                .unwrap_or(catalog.globals.hotkey),
+                .cloned()
+                .unwrap_or_else(|_| catalog.globals.hotkey.clone()),
             hotkey_error: found.hotkey.as_ref().err().map(Into::into),
             notification_error_line: found.notification_error_line,
             local_plugins: found.local_plugins.clone(),
@@ -382,6 +420,12 @@ impl Diagnostics {
     pub fn config_error(&self, error: ConfigDiagnostic) {
         self.catalog.write().expect("plugin catalog").config_error = Some(error);
         self.changed();
+    }
+
+    pub fn command_hotkey(&self, key: &str) -> Option<island_core::Hotkey> {
+        let catalog = self.catalog.read().expect("plugin catalog");
+        let config = catalog.globals.hotkey.get(key)?;
+        config.enabled.then_some(config.binding)
     }
 
     pub fn quarantine(&self, suspect: Option<(String, PluginHealth)>) {
@@ -456,6 +500,21 @@ impl PluginRouter {
 
     pub fn plugin_spec(&self, id: &str) -> Option<Arc<PluginSpec>> {
         self.diagnostics.plugin_spec(id)
+    }
+
+    pub fn has_command(&self, key: &str) -> bool {
+        let Some((plugin, _)) = key.split_once('.') else {
+            return false;
+        };
+        let Some(spec) = self.plugin_spec(plugin) else {
+            return false;
+        };
+        // 停用的插件仍可配置静态操作；自动入口必须由当前来源实际发布。
+        spec.commands.iter().any(|c| c.key.as_ref() == key)
+            || key.starts_with(&spec.activity_key_prefix())
+                && self.generation(plugin).is_some_and(|g| {
+                    g.is_active() && g.observations.published().commands.contains_key(key)
+                })
     }
 
     pub fn report_config_error(&self, error: ConfigDiagnostic) {
@@ -548,12 +607,11 @@ impl PluginRouter {
                     .as_deref()
                     .filter(|g| Arc::ptr_eq(&entry.history, &g.history));
                 let active = current.filter(|g| g.is_active());
-                let activities = active
+                let (activities, commands) = active
                     .map(|g| {
-                        g.observations
+                        let published = g.observations.published();
+                        let activities = published
                             .activities
-                            .lock()
-                            .expect("published Activities")
                             .iter()
                             .map(|(local, requested)| {
                                 let (channel, resident) =
@@ -568,7 +626,8 @@ impl PluginRouter {
                                     presentation: visible.get(local).copied().filter(|_| enabled),
                                 }
                             })
-                            .collect()
+                            .collect();
+                        (activities, published.commands.clone())
                     })
                     .unwrap_or_default();
                 let log = entry.history.log.lock().expect("plugin log");
@@ -603,6 +662,7 @@ impl PluginRouter {
                     spec: entry.spec,
                     health,
                     activities,
+                    commands,
                     reported_priority,
                     recent_log,
                     generation: current.map(|g| g.handle),

@@ -673,6 +673,19 @@ fn a_parked_group_keeps_its_screen_and_yields_only_while_the_dock_is_there() {
     h.stage.set_desktop(a, screens, h.now);
     h.upsert(snapshot("a", 1));
     h.ticks(180);
+    // 跨屏撤销的第一帧，文字就要回到源胶囊。
+    h.begin_drag(Anchor::Dock, b.work.midpoint());
+    h.ticks(180);
+    h.input(Input::CancelInteraction);
+    let mut ink = false;
+    h.stage.draw_commands(|c| {
+        if c.opacity > 0. {
+            assert_eq!(*c.blob, DOCK);
+            assert!(h.blob(&DOCK).contour.sdf(c.rect.midpoint()) <= 0.);
+            ink = true;
+        }
+    });
+    assert!(ink);
     // 移动消息合并到松手，落点正好是另一屏的 Dock 位置。
     h.input(left_down(h.center(Anchor::Dock)));
     h.input(Input::Up(b.dock()));
@@ -1119,6 +1132,9 @@ fn on_demand_is_draggable_and_a_detached_blob_ignores_the_wheel() {
         Some(Owner::Activity(id("manual")))
     );
     let target = Point::new(dock.x, 400.);
+    h.begin_drag(Anchor::Dock, target);
+    h.input(Input::CancelInteraction);
+    assert_eq!(h.anchor("manual"), Anchor::Dock);
     h.begin_drag(Anchor::Dock, target);
     h.ticks(180);
     h.input(Input::Up(target));

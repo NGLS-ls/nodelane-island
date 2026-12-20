@@ -637,7 +637,7 @@ impl Panel {
             if self.fields.tracks.contains_key(&b.id) {
                 self.fields.errors.insert(b.id, message);
             } else {
-                self.error = Some(message);
+                self.error = Some(message.into());
             }
             return false;
         }

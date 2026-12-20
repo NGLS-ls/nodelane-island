@@ -194,9 +194,7 @@ impl<M: TextMeasurer> Stage<M> {
                 work.height,
                 (work.height - top - crate::TOP_MARGIN).max(52.),
             )
-        } else if anchor == Anchor::Dock
-            && let Some(slot) = self.taskbar_slot()
-        {
+        } else if let Some((_, slot)) = self.anchor_taskbar(anchor) {
             (work.width, slot.width)
         } else if matches!(anchor, Anchor::Detached(_)) && edge != Some(DockEdge::Top) {
             (work.width, viewport.detached_limit())

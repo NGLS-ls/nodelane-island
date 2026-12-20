@@ -240,9 +240,7 @@ fn detached_threshold_uses_local_work_area_and_skips_missing_minimal() {
         members: vec![id(1), id(3), id(2)],
         placement: Placement {
             monitor: Some(2),
-            edge: None,
-            fx: 0.5,
-            fy: 0.5,
+            ..Placement::clamped(0.5, 0.5)
         },
     }));
     let mut no_minimal = full_width(116.);

@@ -30,8 +30,9 @@ pub use diagnostics::{
     PluginDiagnostics, PluginLogEntry, UndoNotice,
 };
 pub use discovery::{
-    Discovery, DiscoveryError, OverrideDiagnostic, PluginSpec, RejectedEntry, discover,
-    dock_position_to_toml, same_toml, setting_from_toml, setting_to_toml, validate_local_plugin,
+    Discovery, DiscoveryError, OverrideDiagnostic, PluginCommand, PluginSpec, RejectedEntry,
+    bindings_from_overrides, discover, dock_position_to_toml, monitor_policy_to_toml, same_toml,
+    setting_from_toml, setting_to_toml, validate_local_plugin,
 };
 pub use host::{
     HostAction, HostError, PluginEvent, PluginHost, PluginRouter, SettingsUpdate, UnloadResult,

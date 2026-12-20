@@ -171,6 +171,10 @@ unknown = "private"
     let mut found = discover(&f.dir).unwrap();
     assert!(found.auto_hide_dock);
     assert_eq!(found.monitor_policy, island_core::MonitorPolicy::Primary);
+    assert_eq!(
+        island_script::monitor_policy_to_toml(island_core::MonitorPolicy::Monitor(0x00a1_b2c3)),
+        toml::Value::String("monitor:00a1b2c3".into())
+    );
     assert_eq!(found.dock_position, island_core::DockPosition::LeftCenter);
     assert_eq!(
         found.reduced_motion,

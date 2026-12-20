@@ -193,6 +193,38 @@ impl UserData for Handle<Activity> {
     }
 }
 
+/// 只接受本 VM 的有效 Activity。回调返回前若已结束或同 ID 被替换，撤销本次请求。
+pub(crate) fn command(lua: &Lua, callback: &Function, out: &Sender, serial: u64) -> Result<()> {
+    let request = RefCell::new(None);
+    lua.scope(|scope| {
+        let ctx = lua.create_table()?;
+        ctx.set(
+            "expand",
+            scope.create_function(|_, (_, handle): (Table, mlua::AnyUserData)| {
+                let activity = handle.borrow::<Handle<Activity>>()?;
+                if activity.live.strong_count() == 0
+                    || activity.id.plugin.as_ref() != out.state.plugin
+                {
+                    return Err(Error::runtime("只能请求展开本插件仍在发布的 Activity"));
+                }
+                let mut request = request.borrow_mut();
+                if request.is_some() {
+                    return Err(Error::runtime("一次命令只能请求展开一次"));
+                }
+                *request = Some((activity.id.clone(), activity.live.clone()));
+                Ok(())
+            })?,
+        )?;
+        callback.call::<()>(ctx)
+    })?;
+    if let Some((id, live)) = request.into_inner()
+        && live.strong_count() > 0
+    {
+        out.expand(id, serial);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct Transient {
     channel: Arc<str>,

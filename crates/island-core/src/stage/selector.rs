@@ -160,6 +160,7 @@ impl<M: TextMeasurer> Stage<M> {
             rect.y += step * i as f32;
             rows.push(Target {
                 id: BlobId::Anchor(anchor),
+                taskbar_slot: None,
                 segments,
                 rect,
                 radius: size.height * 0.5,
@@ -178,10 +179,10 @@ impl<M: TextMeasurer> Stage<M> {
             return;
         }
         // 只调整本次绘制目标，收起即回到原 Placement。
-        let zone = targets[0].rect.outset(16.);
+        let zone = targets[0].rect.outset(DROP_MARGIN);
         let mut resting: Vec<_> = rows.iter().map(|row| row.rect).collect();
         for t in targets.iter_mut().filter(|t| t.id.detached()) {
-            if self.anchor_viewport(*t.id.anchor()) != self.viewport {
+            if t.taskbar_slot.is_some() || self.anchor_viewport(*t.id.anchor()) != self.viewport {
                 continue;
             }
             let size = Size::new(t.rect.width, t.rect.height);

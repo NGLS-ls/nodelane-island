@@ -130,7 +130,6 @@ impl<M: TextMeasurer> Stage<M> {
         self.avoidance.return_at = None;
         if self.avoidance.destination != next {
             self.avoidance.destination = next;
-            self.retry_displaced();
             self.sync_parking();
         }
     }

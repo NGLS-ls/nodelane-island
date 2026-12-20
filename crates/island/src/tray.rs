@@ -105,7 +105,7 @@ impl Tray {
         self.update_paused(|_| value)
     }
 
-    fn update_paused(&self, change: impl FnOnce(bool) -> bool) -> Result<()> {
+    pub(crate) fn update_paused(&self, change: impl FnOnce(bool) -> bool) -> Result<()> {
         // The tray and Stage menu share the successful send order. Neither callback
         // takes this lock on the Island UI thread.
         let mut paused = self.paused.lock().expect("resident controls");

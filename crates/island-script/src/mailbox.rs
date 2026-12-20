@@ -11,6 +11,7 @@ use island_core::{
         HOST_ALERT_CHANNEL, HostCommand, PREVIEW_ALERT_PREFIX,
     },
     arbiter::Owner,
+    hotkey::CommandTargets,
     layout::{Identity, NodeId},
     prefs::{PreviewResponse, PreviewUnavailable},
     stage::{Input, TextEdit},
@@ -660,6 +661,10 @@ fn watchdog_id(generation: u64, episode: u64) -> String {
 #[derive(Default)]
 struct Outgoing {
     closed: bool,
+    // 每个插件只保留最新的代次声明；全岛只有最后一次按键可请求展开。
+    commands: VecDeque<Input>,
+    command_batch: Option<usize>,
+    expansion: Option<(ActivityId, u64, u64)>,
     // Only the lifecycle coordinator writes here. Policies and retirement must
     // reach the Stage before the first snapshot from a successor.
     controls: VecDeque<Input>,
@@ -676,12 +681,15 @@ struct Outgoing {
 impl Outgoing {
     fn is_empty(&self) -> bool {
         self.controls.is_empty()
+            && self.commands.is_empty()
+            && self.expansion.is_none()
             && self.order.is_empty()
             && self.retiring.is_empty()
             && self.watchdog.is_empty()
     }
 
     fn discard_generation(&mut self, generation: u64, keep_host_alert: bool) {
+        self.expansion.take_if(|(_, g, _)| *g == generation);
         self.watchdog.retain(|b| b.generation != generation);
         self.order.retain(|key| {
             if !(keep_host_alert && key.is_host())
@@ -693,6 +701,49 @@ impl Outgoing {
                 true
             }
         });
+    }
+
+    fn expansion(&mut self) -> Option<Input> {
+        let (id, _, _) = self.expansion.as_ref()?;
+        // 同一次回调可能刚刚创建或更新目标，先送达它的快照。
+        if self.pending.contains_key(&Subject::Activity(id.clone())) {
+            return None;
+        }
+        let (id, generation, serial) = self.expansion.take()?;
+        Some(Input::ExpandCommand(id, generation, serial))
+    }
+
+    fn queue_commands(&mut self, plugin: &str, generation: u64, targets: Arc<CommandTargets>) {
+        // 原位合并，不能让反复增删活动的插件凭 ID 排序一直抢在其他插件之前。
+        for input in &mut self.commands {
+            if let Input::Commands(id, g, commands) = input
+                && id.as_ref() == plugin
+            {
+                *g = generation;
+                *commands = targets;
+                return;
+            }
+        }
+        self.commands
+            .push_back(Input::Commands(plugin.into(), generation, targets));
+    }
+
+    fn next_input(&mut self) -> Option<Input> {
+        if let Some(control) = self.controls.pop_front() {
+            // 换代后，先同步已排队的撤销，再投递新代快照。
+            self.command_batch = None;
+            return Some(control);
+        }
+        // 每轮只处理开始时已有的目录，期间新增的排到快照、撤回和看门狗之后。
+        let remaining = self.command_batch.get_or_insert(self.commands.len());
+        if *remaining > 0 {
+            *remaining -= 1;
+            return self.commands.pop_front();
+        }
+        self.command_batch = None;
+        self.expansion()
+            .or_else(|| self.pop().map(Input::Command))
+            .or_else(|| self.commands.pop_front())
     }
 
     fn pop(&mut self) -> Option<HostCommand> {
@@ -759,6 +810,7 @@ impl Outbox {
         Sender {
             out: Arc::downgrade(self),
             state,
+            commands: false,
             retired: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -794,11 +846,7 @@ impl Outbox {
             if q.closed {
                 break;
             }
-            if let Some(input) = q
-                .controls
-                .pop_front()
-                .or_else(|| q.pop().map(Input::Command))
-            {
+            if let Some(input) = q.next_input() {
                 self.consumed(&q);
                 drop(q);
                 if !send(input) {
@@ -873,6 +921,7 @@ impl Outbox {
 pub(crate) struct Sender {
     out: Weak<Outbox>,
     pub(crate) state: Arc<GenerationState>,
+    pub(crate) commands: bool,
     retired: Arc<AtomicBool>,
 }
 
@@ -884,6 +933,44 @@ pub(crate) enum Retirement {
 }
 
 impl Sender {
+    pub(crate) fn enable_commands(&self, prefix: String, actions: &[crate::PluginCommand]) {
+        if self.commands
+            && let Some(out) = self.out.upgrade()
+        {
+            let mut q = out.queue.lock().expect("outbox lock");
+            if !q.closed && !self.retired.load(Ordering::Acquire) {
+                let mut published = self.state.observations.published();
+                published.enable_commands(prefix, actions);
+                if !published.commands.is_empty() {
+                    q.queue_commands(
+                        &self.state.plugin,
+                        self.state.handle,
+                        published.commands.clone(),
+                    );
+                    signal(&out.ready);
+                    self.state.diagnostics.changed();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn expand(&self, id: ActivityId, serial: u64) {
+        if self.commands
+            && let Some(out) = self.out.upgrade()
+        {
+            let mut q = out.queue.lock().expect("outbox lock");
+            if !q.closed
+                && !self.retired.load(Ordering::Acquire)
+                && q.expansion
+                    .as_ref()
+                    .is_none_or(|(_, _, last)| *last < serial)
+            {
+                q.expansion = Some((id, self.state.handle, serial));
+                signal(&out.ready);
+            }
+        }
+    }
+
     pub(crate) fn state(&self) -> Arc<GenerationState> {
         self.state.clone()
     }
@@ -1020,10 +1107,22 @@ impl Sender {
             }
             command => command,
         };
-        if self.state.observations.published(&command) {
-            self.state.diagnostics.changed();
-        }
         let empty = q.is_empty();
+        if matches!(key, Subject::Activity(_)) {
+            let mut published = self.state.observations.published();
+            // 单次发布只会增删一个 ID；仅渠道变化时不必重新同步注册。
+            let before = published.commands.len();
+            if published.update(&command) {
+                if before != published.commands.len() {
+                    q.queue_commands(
+                        &self.state.plugin,
+                        self.state.handle,
+                        published.commands.clone(),
+                    );
+                }
+                self.state.diagnostics.changed();
+            }
+        }
         let previous = q.pending.insert(key.clone(), (self.state.handle, command));
         if previous.is_none() {
             q.order.push_back(key);
@@ -1084,6 +1183,9 @@ impl Sender {
             return;
         }
         let generation = self.state.handle;
+        if self.commands && !self.state.observations.published().commands.is_empty() {
+            q.queue_commands(&self.state.plugin, generation, Arc::default());
+        }
         if let Some(mut ids) = q.published.remove(&generation) {
             if reason == Retirement::Reload {
                 // Grace applies to live Activities. Deliver an explicit finish even
@@ -1110,6 +1212,28 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_churn_cannot_starve_other_routes_or_publications() {
+        let mut q = Outgoing::default();
+        let id = ActivityId::new("other", "done");
+        let key = Subject::Activity(id.clone());
+        q.pending
+            .insert(key.clone(), (3, HostCommand::End(id.clone())));
+        q.order.push_back(key);
+        q.queue_commands("a", 1, Arc::default());
+        q.queue_commands("z", 2, Arc::default());
+        // 每消费一条消息，首个插件都产生新目录；换代时只需投递最新的一份。
+        assert!(matches!(q.next_input(), Some(Input::Commands(_, 1, _))));
+        q.queue_commands("a", 1, Arc::default());
+        assert!(matches!(q.next_input(), Some(Input::Commands(_, 2, _))));
+        q.queue_commands("a", 4, Arc::default());
+        assert!(
+            matches!(q.next_input(), Some(Input::Command(HostCommand::End(current))) if current == id)
+        );
+        assert!(matches!(q.next_input(), Some(Input::Commands(_, 4, _))));
+        assert!(q.is_empty());
+    }
 
     #[test]
     fn editor_keeps_commits_across_actions_and_queue_pressure() {

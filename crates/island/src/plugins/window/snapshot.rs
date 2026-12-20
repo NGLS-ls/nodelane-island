@@ -1,6 +1,8 @@
 use super::{Window, autostart};
-use crate::plugins::edits::active_hotkey;
-use island_core::prefs::window::Plugin;
+use island_core::{
+    hotkey::{Bindings, CommandTarget, activity_binding},
+    prefs::window::{Plugin, Shortcut},
+};
 use island_script::{
     Credentials, DiagnosticsSnapshot, LogLevel, PluginDiagnostics, PluginRouter, PluginSpec,
     setting_from_toml,
@@ -152,6 +154,97 @@ fn plugin(
     }
 }
 
+fn shortcuts(
+    plugins: &[PluginDiagnostics],
+    mut bindings: Bindings,
+    ui: &island_win::InputSender,
+) -> Arc<[Shortcut]> {
+    let status = ui.hotkey_status();
+    let mut rows = Shortcut::host();
+    for plugin in plugins {
+        let spec = &plugin.spec;
+        let mut add = |key, label, description, missing: bool| {
+            rows.push(Shortcut {
+                key,
+                plugin: Some(spec.id.as_str().into()),
+                label,
+                description,
+                binding: None,
+                active: None,
+                error: missing.then(|| "活动暂未发布，再次发布后沿用此设置".into()),
+                removed: missing,
+            });
+        };
+        for (key, target) in plugin.commands.iter() {
+            if let CommandTarget::Activity(id) = target {
+                let label = if plugin.activities.len() == 1 {
+                    format!("展开或收起{}", spec.name)
+                } else {
+                    format!("展开或收起{} · {}", spec.name, id.escape_debug())
+                };
+                add(key.clone(), label.into(), None, false);
+            }
+        }
+        for command in spec.commands.iter() {
+            add(
+                command.key.clone(),
+                command.label.clone(),
+                command.description.clone(),
+                false,
+            );
+        }
+        // 暂未发布和更换来源分开显示；前者仍归本插件，允许清除但不再接受改绑。
+        use std::ops::Bound::{Included, Unbounded};
+        let prefix = spec.activity_key_prefix();
+        for (key, _) in bindings.range::<str, _>((Included(prefix.as_str()), Unbounded)) {
+            let Some(id) = key.strip_prefix(&prefix) else {
+                break;
+            };
+            if !plugin.commands.contains_key(key) {
+                add(
+                    key.clone(),
+                    format!("展开或收起{} · {id}", spec.name).into(),
+                    None,
+                    true,
+                );
+            }
+        }
+    }
+    for row in &mut rows {
+        row.binding = bindings.remove(&row.key);
+        if row.removed {
+            continue;
+        }
+        let state = status.get(&row.key).copied().unwrap_or_default();
+        row.active = state.active();
+        if let HotkeyStatus::Conflict { requested, active } = state {
+            let suffix =
+                active.map_or_else(|| "当前未注册".into(), |key| format!("保留原快捷键 {key}"));
+            row.error = Some(format!(
+                "{requested} 无法注册，可能已被系统或其他应用占用。{suffix}"
+            ));
+        }
+    }
+    // 不再声明或来源改变的命令保留供清理，不交给同名的新命令。
+    for (key, binding) in bindings {
+        let label = match activity_binding(&key) {
+            Some((plugin, id)) => format!("{plugin} · {id}").into(),
+            None => key.split('@').next().unwrap_or(&key).into(),
+        };
+        rows.push(Shortcut {
+            key,
+            plugin: None,
+            label,
+            description: None,
+            binding: Some(binding),
+            active: None,
+            error: Some("命令已移除或来源已变更".into()),
+            removed: true,
+        });
+    }
+    rows.into()
+}
+
 impl Window {
     pub(super) fn update(&mut self, snapshot: DiagnosticsSnapshot) {
         let state = &mut self.state;
@@ -168,6 +261,11 @@ impl Window {
             }
         }
         let globals = snapshot.globals;
+        let display_generation = self.controls.ui.display_generation();
+        if self.display_generation != display_generation {
+            self.display_generation = display_generation;
+            environment.monitors = island_win::attached_monitors().into();
+        }
         environment.monitor_policy = globals.monitor_policy;
         environment.dock_position = globals.dock_position;
         environment.scale = globals.scale;
@@ -185,28 +283,14 @@ impl Window {
             format!("config.toml 第 {line} 行的 local_plugins 无效。local_plugins 应为绝对路径字符串数组，已忽略无效项。")
         });
         state.local_plugins = globals.local_plugins.into();
-        environment.hotkey = globals.hotkey;
-        let hotkey = self.controls.ui.hotkey_status();
-        environment.active_hotkey = active_hotkey(hotkey);
-        environment.hotkey_error = globals
-            .hotkey_error
-            .map(|error| {
-                let at = error
-                    .line
-                    .map_or_else(String::new, |line| format!("（第 {line} 行）"));
-                format!("config.toml 中的快捷键无效{at}，沿用上次有效快捷键")
-            })
-            .or_else(|| {
-                if let HotkeyStatus::Conflict { requested, active } = hotkey {
-                    let suffix = active.map_or_else(
-                        || "暂无可用快捷键".into(),
-                        |key| format!("保留原快捷键 {key}"),
-                    );
-                    Some(format!("{requested} 已被其他程序占用，{suffix}"))
-                } else {
-                    None
-                }
-            });
+        environment.shortcuts = shortcuts(&snapshot.plugins, globals.hotkey, &self.controls.ui);
+        environment.captured_hotkey = self.controls.ui.captured_hotkey();
+        environment.hotkey_error = globals.hotkey_error.map(|error| {
+            let at = error
+                .line
+                .map_or_else(String::new, |line| format!("（第 {line} 行）"));
+            format!("config.toml 中的快捷键无效{at}，沿用上次有效快捷键。请修复后再编辑。")
+        });
         // 到期和撤销都由写入线程主动通知，关窗无需转移计时器。
         state.undo = snapshot.undo.map(|notice| (notice.id, notice.title));
         state.scanning = snapshot.scanning;

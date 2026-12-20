@@ -53,6 +53,7 @@ pub enum HostError {
 
 #[derive(Clone, Debug)]
 pub enum PluginEvent {
+    Command(Arc<str>, u64),
     Click {
         owner: Owner,
         node: NodeId,
@@ -202,7 +203,9 @@ impl PluginHost {
                 self.notifications.clone(),
             )?;
             diagnostics.launch_error(&spec.id, None);
-            let out = self.out.sender(state.clone());
+            let mut out = self.out.sender(state.clone());
+            // 无头 PluginHost 只消费 HostCommand；全局注册随 Supervisor 的输入转发启用。
+            out.commands = self.session.is_some();
             self.watchdog.register(out.clone());
             let worker = Worker::new(
                 state.clone(),
@@ -563,6 +566,16 @@ impl PluginRouter {
             Owner::Overflow(_) => None,
         };
         let (sender, event) = match event {
+            StageEvent::Command {
+                plugin,
+                generation,
+                id,
+                serial,
+            } => (
+                self.sender(&plugin)
+                    .filter(|s| s.state.handle == generation && s.state.is_active()),
+                PluginEvent::Command(id, serial),
+            ),
             // 看门狗的 Alert id 只含代次和序号；按钮 Key 固定指向出错插件，换代后仍可定位。
             StageEvent::Click {
                 owner: Owner::Alert(id),
@@ -646,7 +659,9 @@ impl PluginRouter {
                 self.set_placements(&groups);
                 return true;
             }
-            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) => return false,
+            StageEvent::Menu(_) | StageEvent::HostAlertShown(_) | StageEvent::TogglePause => {
+                return false;
+            }
         };
         sender.is_some_and(|s| s.post(event))
     }

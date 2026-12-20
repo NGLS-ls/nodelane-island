@@ -175,6 +175,12 @@ fn editor_autofocus_requires_a_fresh_explicit_expansion_of_the_same_document() {
     assert!(!h.stage.editing(), "不能把一次点击借给换入的文档");
     h.input(Input::OutsideDown);
     h.ticks(180);
+    h.input(Input::OpenActivity(id("reader"), true));
+    h.ticks(180);
+    assert!(h.stage.editing() && h.stage.focus_ring().is_none());
+    h.input(Input::OpenActivity(id("reader"), true));
+    h.ticks(180);
+    assert!(!h.stage.editing() && h.stage.reading_owner().is_none());
     h.input(Input::BeginNavigation);
     h.input(Input::Key(NavigationKey::Enter));
     h.ticks(180);
@@ -183,6 +189,17 @@ fn editor_autofocus_requires_a_fresh_explicit_expansion_of_the_same_document() {
     h.upsert(note("two"));
     h.ticks(180);
     assert!(!h.stage.editing());
+
+    // 排队恢复期间还没有正文轨道；换走再换回也不能沿用原授权。
+    for replaced in [false, true] {
+        let mut h = super::selector::open_queued(note("one"));
+        if replaced {
+            h.upsert(note("two"));
+            h.upsert(note("one"));
+        }
+        h.ticks(500);
+        assert_eq!(h.stage.editing(), !replaced);
+    }
 }
 
 #[test]

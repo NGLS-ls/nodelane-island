@@ -470,10 +470,16 @@ impl App {
 
     fn place_editor(&mut self) -> WinResult<()> {
         let (cmd, point) = self.stage.editor_view().ok_or(E_UNEXPECTED)?;
-        let projection = self.desktop.as_ref().map_or_else(
+        let mut projection = self.desktop.as_ref().map_or_else(
             || Projection::input(self.display),
             |d| d.project(cmd.rect.center().0, true),
         );
+        // 输入窗收紧到可交互区域后，它的客户区原点不再等于工作区原点。
+        // 子编辑框位置仍按窗口客户区计算，因此扣除输入窗左上角的偏移。
+        let base = self.desktop.as_ref().map_or(self.display.work, |d| d.input);
+        let window = self.input_window.rect()?;
+        projection.x += base.left - window.left;
+        projection.y += base.top - window.top;
         let (Owner::Activity(id), Paint::ScrollText(run)) = (cmd.owner, cmd.paint) else {
             return Err(E_UNEXPECTED.into());
         };

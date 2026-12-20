@@ -6,8 +6,7 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 use island_core::{
-    DockPosition, Hotkey, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
-    ReducedMotionPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy, ReducedMotionPolicy,
     prefs::{
         PluginHealth,
         window::{AppUpdate, Open, UpdateStage},
@@ -27,20 +26,48 @@ fn selected_index<T: Eq, L>(options: &[(T, L)], value: T) -> usize {
         .expect("选项须包含当前策略")
 }
 
-fn policy<T: Copy + Eq + 'static, const N: usize>(
+pub(super) fn monitor_options(
+    env: &island_core::prefs::window::Environment,
+) -> Vec<(MonitorPolicy, SharedString)> {
+    let mut options = vec![
+        (MonitorPolicy::Cursor, "跟随光标".into()),
+        (MonitorPolicy::Foreground, "跟随前台窗口".into()),
+        (MonitorPolicy::Primary, "主显示器".into()),
+    ];
+    for (i, info) in env.monitors.iter().enumerate() {
+        let choice = MonitorPolicy::Monitor(info.id);
+        if options.iter().all(|(existing, _)| *existing != choice) {
+            options.push((choice, info.label(i + 1).into()));
+        }
+    }
+    if let policy @ MonitorPolicy::Monitor(_) = env.monitor_policy
+        && options.iter().all(|(existing, _)| *existing != policy)
+    {
+        options.push((policy, "已断开的显示器".into()));
+    }
+    options
+}
+
+fn policy<T: Copy + Eq + 'static, S: Into<SharedString>>(
     label: &'static str,
     value: T,
-    options: [(T, impl Into<SharedString>); N],
+    options: impl IntoIterator<Item = (T, S)>,
     command: fn(T) -> Command,
     locked: bool,
     cx: &Context<Panel>,
 ) -> Div {
-    let selected = selected_index(&options, value);
-    let values = options.each_ref().map(|(item, _)| *item);
+    let (values, names): (Vec<T>, Vec<SharedString>) = options
+        .into_iter()
+        .map(|(v, name)| (v, name.into()))
+        .unzip();
+    let selected = values
+        .iter()
+        .position(|item| *item == value)
+        .expect("选项须包含当前策略");
     combo(
         key(label),
         label,
-        options.map(|(_, name)| name.into()).into(),
+        names,
         selected,
         locked,
         cx.processor(move |p, i: usize, _, cx| p.send(command(values[i]), cx)),
@@ -567,15 +594,12 @@ impl Panel {
         let monitor = policy(
             "目标显示器",
             env.monitor_policy,
-            [
-                (MonitorPolicy::Primary, "主显示器"),
-                (MonitorPolicy::Cursor, "跟随光标"),
-                (MonitorPolicy::Foreground, "跟随前台窗口"),
-            ],
+            monitor_options(env),
             Command::Monitor,
             locked,
             cx,
-        );
+        )
+        .w(control::MONITOR_COMBO);
         let scale = policy(
             "岛的缩放",
             env.scale,
@@ -689,51 +713,12 @@ impl Panel {
                 Command::ScreenshotHide,
             ));
 
-        // 改绑冲突时 Windows 可能仍保留旧键，实际生效值只取注册结果。
-        let hotkey = env.hotkey;
-        let active = match env.active_hotkey {
-            Some(key) => format!("当前生效：{key}"),
-            None if hotkey.enabled => "当前未注册".into(),
-            None => "已停用".into(),
-        };
-        let focus_label = "使用快捷键聚焦 NodeLane Island";
-        let enabled = toggle(
-            "hotkey-enabled",
-            focus_label,
-            hotkey.enabled,
-            locked,
-            cx.listener(move |p, &enabled, _, cx| {
-                p.send(Command::Hotkey(HotkeyConfig { enabled, ..hotkey }), cx)
-            }),
-        );
-        let bind = move |binding| Command::Hotkey(HotkeyConfig { binding, ..hotkey });
-        let keys = row()
-            .flex_wrap()
-            .child(shortcut(
-                hotkey.binding,
-                locked,
-                cx.processor(move |p, binding, _, cx| p.send(bind(binding), cx)),
-            ))
-            .child(
-                self.action("reset-hotkey", "复原", bind(Hotkey::default()), cx)
-                    .accessibility_label("复原快捷键")
-                    .disabled(locked || hotkey.binding == Hotkey::default()),
-            );
-        let startup = group(c)
-            .child(switch(
-                "登录时启动",
-                None,
-                env.autostart,
-                Command::Autostart,
-            ))
-            .child(divider(c))
-            .child(setting(c, focus_label, Some(&active), enabled))
-            .child(divider(c))
-            .child(setting(c, "组合键", None, keys));
-        let shortcuts = section("启动与快捷键", startup)
-            .when_some(env.hotkey_error.as_ref(), |s, error| {
-                s.child(info_bar(c, Severity::Warning, error.clone()))
-            });
+        let startup = group(c).child(switch(
+            "登录时启动",
+            None,
+            env.autostart,
+            Command::Autostart,
+        ));
 
         column()
             .gap(space::SECTION)
@@ -741,7 +726,7 @@ impl Panel {
             .child(section("停靠与外观", dock))
             .child(section("行为与动效", behavior))
             .child(section("隐藏与捕获", hiding))
-            .child(shortcuts)
+            .child(section("启动", startup))
     }
 
     pub(super) fn about(&self, width: Pixels, cx: &Context<Self>) -> Div {
@@ -803,7 +788,52 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Colors, project_links};
+    use super::{Colors, MonitorPolicy, monitor_options, project_links};
+    use island_core::prefs::window::{Environment, MonitorInfo};
+
+    #[test]
+    fn monitor_options_format_connected_labels_and_retain_disconnected_selection() {
+        let mut env = Environment {
+            monitors: vec![
+                MonitorInfo {
+                    id: 0x1111_1111,
+                    name: "DELL U2723QE".into(),
+                    primary: true,
+                },
+                MonitorInfo {
+                    id: 0x2222_2222,
+                    name: String::new(),
+                    primary: false,
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let connected: Vec<_> = monitor_options(&env)
+            .into_iter()
+            .map(|(p, l)| (p, l.to_string()))
+            .collect();
+        assert_eq!(
+            connected,
+            vec![
+                (MonitorPolicy::Cursor, "跟随光标".into()),
+                (MonitorPolicy::Foreground, "跟随前台窗口".into()),
+                (MonitorPolicy::Primary, "主显示器".into()),
+                (
+                    MonitorPolicy::Monitor(0x1111_1111),
+                    "1 · DELL U2723QE（主显示器）".into()
+                ),
+                (MonitorPolicy::Monitor(0x2222_2222), "显示器 2".into()),
+            ]
+        );
+
+        env.monitor_policy = MonitorPolicy::Monitor(0xdead_beef);
+        let offline = monitor_options(&env);
+        assert_eq!(
+            offline.last().map(|(p, l)| (*p, l.as_ref())),
+            Some((MonitorPolicy::Monitor(0xdead_beef), "已断开的显示器"))
+        );
+    }
     use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext, Window, prelude::*};
 
     #[derive(Default)]

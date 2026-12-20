@@ -361,6 +361,10 @@ impl<M: TextMeasurer> Stage<M> {
 
     pub(super) fn reconcile_interaction(&mut self) {
         self.reconcile_menu();
+        // 等待挂载期间目标也可能换文档，即使尚无可见内容变化也要撤销旧授权。
+        if self.pending_editor.is_some() && self.autofocus() != self.pending_editor {
+            self.pending_editor = None;
+        }
         // 编辑焦点不能像导航焦点一样回退到相邻目标。
         if self.editor.is_some() && self.editor_view().is_none() {
             self.exit_interaction();

@@ -1,4 +1,4 @@
-use super::{PluginSpec, ReadError, config, schema};
+use super::{PluginCommand, PluginSpec, ReadError, config, schema};
 use island_core::{activity::HOST_ALERT_CHANNEL, arbiter::PluginPolicy, prefs::PluginIcon};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use std::{collections::BTreeMap, ops::Range, path::Path, sync::Arc};
@@ -113,6 +113,7 @@ pub(super) fn parse(
         .transpose()?;
     let mut settings = None;
     let mut channels = None;
+    let mut commands = None;
     while let Some((n, line)) = lines.next() {
         match line.trim() {
             "" => {}
@@ -121,6 +122,9 @@ pub(super) fn parse(
             }
             "==Channels==" if channels.is_none() => {
                 channels = Some(lines.section(n, "==/Channels==")?)
+            }
+            "==Commands==" if commands.is_none() => {
+                commands = Some(lines.section(n, "==/Commands==")?)
             }
             other => {
                 return Err(ReadError::at(
@@ -137,9 +141,55 @@ pub(super) fn parse(
         .unwrap_or_default();
     let settings = config::pure_table(&schema.defaults()).expect("Header defaults came from TOML");
     let (channels, channel_meta) = config::channels(channels.as_ref())?;
+    let origin = origin.unwrap_or_default();
+    let mut declarations = Vec::new();
+    if let Some(section) = commands {
+        for (key, item) in section.doc.iter() {
+            let d = section.declaration(key, item)?;
+            if declarations.len() == 64 {
+                return Err(ReadError::at(d.line, "每个插件最多声明 64 个命令"));
+            }
+            if key.is_empty()
+                || key.len() > 64
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(ReadError::at(
+                    d.line,
+                    "命令 ID 应为 1–64 个字母、数字、下划线或连字符",
+                ));
+            }
+            let text = |field: &str, limit| -> Result<Arc<str>, ReadError> {
+                let value: String = d.required(field)?;
+                if value.trim().is_empty()
+                    || value.chars().count() > limit
+                    || value.contains(char::is_control)
+                {
+                    return Err(d.error(field, format!("请填写 1–{limit} 个字符的单行文本")));
+                }
+                Ok(value.into())
+            };
+            d.check_fields(&["kind", "label", "description"], &[])?;
+            if d.optional::<String>("kind")?.is_some_and(|v| v != "action") {
+                return Err(d.error("kind", "只支持 action，活动由宿主自动提供展开入口"));
+            }
+            declarations.push(PluginCommand {
+                key: format!("{id}.{key}@{origin}").into(),
+                id: key.into(),
+                label: text("label", 80)?,
+                description: d
+                    .fields
+                    .contains_key("description")
+                    .then(|| text("description", 256))
+                    .transpose()?,
+            });
+        }
+    }
     Ok(PluginSpec {
         id: id.to_owned(),
-        origin: origin.unwrap_or_default(),
+        origin,
+        commands: declarations.into(),
         id_line,
         policy: PluginPolicy {
             name: Some(name.as_str().into()),

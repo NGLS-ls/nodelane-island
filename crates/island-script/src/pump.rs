@@ -16,7 +16,8 @@ use island_core::{
 };
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table};
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
+    collections::HashMap,
     ops::ControlFlow,
     path::Path,
     rc::Rc,
@@ -210,6 +211,9 @@ impl Worker {
         }
         let publications =
             publication::install(lua, &island, self.out.clone(), self.host_actions.clone())?;
+        let commands = spec.commands.clone();
+        let activity_prefix = spec.activity_key_prefix();
+        let handlers = install_commands(lua, &island, &spec, &self.state)?;
         let script = spec.script.clone();
         let name = format!("@{}", spec.source.display());
         let prefs = Preferences::install(
@@ -229,6 +233,7 @@ impl Worker {
             subs: &subs,
             http,
             publications,
+            handlers,
             prefs,
         };
         // 顶层完整返回后才接收回调。失败也要走下方的卸载路径，让已启动的原生线程退出。
@@ -236,9 +241,18 @@ impl Worker {
             match self.state.executing(|| {
                 lua.load(script.trim_start_matches('\u{feff}'))
                     .set_name(name)
-                    .exec()
+                    .exec()?;
+                if pump.handlers.get().is_none() && !commands.is_empty() {
+                    return Err(mlua::Error::runtime(
+                        "请在初始化时用 island.commands 注册 action",
+                    ));
+                }
+                Ok(())
             }) {
-                Ok(()) => self.state.inbox.initialized(),
+                Ok(()) => {
+                    self.state.inbox.initialized();
+                    self.out.enable_commands(activity_prefix, &commands);
+                }
                 Err(e) => self.start_failed(&error_message(&e)),
             }
         }
@@ -313,6 +327,7 @@ struct Pump<'a> {
     subs: &'a Subscriptions,
     http: Rc<Http>,
     publications: Publications,
+    handlers: CommandHandlers,
     prefs: Preferences,
 }
 
@@ -458,6 +473,12 @@ impl Pump<'_> {
 
     fn dispatch(&self, event: PluginEvent) -> mlua::Result<Flow> {
         Ok(match event {
+            PluginEvent::Command(id, serial) => self.worker.call(|| {
+                if let Some(callback) = self.handlers.get().and_then(|h| h.get(id.as_ref())) {
+                    publication::command(self.lua, callback, &self.worker.out, serial)?;
+                }
+                Ok(())
+            }),
             PluginEvent::Custom { name, payload } => {
                 // Allocating an argument can run a plugin's Lua finalizer, too.
                 let payload = payload
@@ -593,6 +614,62 @@ impl Pump<'_> {
             PluginEvent::Unload => Flow::Break(()),
         })
     }
+}
+
+type CommandHandlers = Rc<OnceCell<HashMap<String, Function>>>;
+
+fn install_commands(
+    lua: &Lua,
+    island: &Table,
+    spec: &PluginSpec,
+    state: &Arc<GenerationState>,
+) -> mlua::Result<CommandHandlers> {
+    let handlers = CommandHandlers::default();
+    let register = handlers.clone();
+    let commands = spec.commands.clone();
+    island.set(
+        "commands",
+        lua.create_function(move |_, table: Table| {
+            // 拷贝回调引用，避免注册后修改 Lua 表绕过静态声明。
+            let mut callbacks = HashMap::new();
+            for pair in table.pairs::<mlua::LuaString, Function>() {
+                let (id, callback) = pair?;
+                let id = id.to_str()?;
+                if !commands.iter().any(|c| c.id.as_ref() == &*id) {
+                    return Err(mlua::Error::runtime(format!("未声明的 action: {id}")));
+                }
+                callbacks.insert(id.to_owned(), callback);
+            }
+            if let Some(missing) = commands
+                .iter()
+                .find(|c| !callbacks.contains_key(c.id.as_ref()))
+            {
+                return Err(mlua::Error::runtime(format!(
+                    "缺少 action 回调: {}",
+                    missing.id
+                )));
+            }
+            register
+                .set(callbacks)
+                .map_err(|_| mlua::Error::runtime("island.commands 只能注册一次"))
+        })?,
+    )?;
+    let commands = spec.commands.clone();
+    let state = state.clone();
+    island.set(
+        "command_hotkey",
+        lua.create_function(move |_, id: String| {
+            let command = commands
+                .iter()
+                .find(|c| c.id.as_ref() == id)
+                .ok_or_else(|| mlua::Error::runtime("未声明的命令"))?;
+            Ok(state
+                .diagnostics
+                .command_hotkey(&command.key)
+                .map(|key| key.to_string()))
+        })?,
+    )?;
+    Ok(handlers)
 }
 
 fn install_log(lua: &Lua, island: &Table, state: &Arc<GenerationState>) -> mlua::Result<()> {

@@ -168,6 +168,7 @@ impl<M: TextMeasurer> Stage<M> {
                 )
             };
         vec![Target {
+            taskbar_slot: None,
             id,
             radius,
             rect,

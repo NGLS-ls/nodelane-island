@@ -1,10 +1,18 @@
 use crate::monitor::visible_window;
-use island_core::{Hotkey, HotkeyConfig, stage::NavigationKey, view::Button};
+use island_core::{
+    Hotkey,
+    activity::ActivityId,
+    hotkey::{Bindings, CommandTarget, CommandTargets, PAUSE, PREFERENCES, activity_binding},
+    stage::NavigationKey,
+    view::Button,
+};
+use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 use windows::{
     Win32::{
         Foundation::*,
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            SystemInformation::GetTickCount64,
             Threading::GetCurrentProcessId,
         },
         UI::{
@@ -31,6 +39,16 @@ pub enum HotkeyStatus {
     },
 }
 
+impl HotkeyStatus {
+    pub fn active(self) -> Option<Hotkey> {
+        match self {
+            Self::Registered(key) => Some(key),
+            Self::Conflict { active, .. } => active,
+            Self::Disabled => None,
+        }
+    }
+}
+
 pub(super) struct Registration {
     window: HWND,
     id: i32,
@@ -39,7 +57,7 @@ pub(super) struct Registration {
 impl Registration {
     pub fn new(window: HWND, id: i32, key: Hotkey) -> Result<Self> {
         let modifiers = HOT_KEY_MODIFIERS(key.modifiers()) | MOD_NOREPEAT;
-        // SAFETY: Both application IDs belong exclusively to this UI thread's input HWND.
+        // SAFETY: ID 由输入窗所属线程独占，注册期间不会复用。
         unsafe { RegisterHotKey(Some(window), id, modifiers, key.vk())? };
         Ok(Self { window, id })
     }
@@ -54,53 +72,228 @@ impl Drop for Registration {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Target {
+    Preferences,
+    Pause,
+    Toggle(ActivityId),
+    Action {
+        plugin: Arc<str>,
+        generation: u64,
+        id: Arc<str>,
+    },
+}
+
+pub(super) type Statuses = BTreeMap<Arc<str>, HotkeyStatus>;
+type Registrations<R> = BTreeMap<Hotkey, (i32, Arc<str>, Rc<R>)>;
+
 pub(super) struct Hotkeys<R> {
-    active: Option<(i32, Hotkey, R)>,
+    pub bindings: Bindings,
+    commands: BTreeMap<Arc<str>, (u64, Arc<CommandTargets>)>,
+    active: Registrations<R>,
+    // 重新分配时和旧路由共同持有注册，避免受理期间旧插件退役，组合键被外部抢走。
+    reserved: Option<(Hotkey, i32, Rc<R>)>,
+    next: i32,
+    serial: u64,
+    grant: Option<(u64, HWND)>,
 }
 
 impl<R> Default for Hotkeys<R> {
     fn default() -> Self {
-        Self { active: None }
+        Self {
+            bindings: Bindings::new(),
+            commands: BTreeMap::new(),
+            active: BTreeMap::new(),
+            reserved: None,
+            next: 0,
+            serial: 0,
+            grant: None,
+        }
     }
 }
 
 impl<R> Hotkeys<R> {
-    pub fn apply(
+    pub fn commands(
         &mut self,
-        config: HotkeyConfig,
-        register: impl FnOnce(i32, Hotkey) -> Result<R>,
-    ) -> HotkeyStatus {
-        if !config.enabled {
-            self.active = None;
-            return HotkeyStatus::Disabled;
+        plugin: Arc<str>,
+        generation: u64,
+        commands: Arc<CommandTargets>,
+    ) -> bool {
+        // 邮箱合并后可能只收到失败新代的撤销，旧代也应一并释放。
+        let previous = self.commands.get(&plugin);
+        if previous.is_some_and(|(g, _)| *g > generation) {
+            return false;
         }
-        let requested = config.binding;
-        let active = self.active.as_ref().map(|(_, key, _)| *key);
-        if active != Some(requested) {
-            // Register on the other ID before releasing the working combination.
-            let id = if self.active.as_ref().is_some_and(|entry| entry.0 == 1) {
-                2
-            } else {
-                1
-            };
-            match register(id, requested) {
-                Ok(guard) => self.active = Some((id, requested, guard)),
-                Err(error) => {
-                    tracing::warn!(%requested, %error, "global hotkey registration failed");
-                    return HotkeyStatus::Conflict { requested, active };
+        // 无绑定的活动增删无需重试其他插件的注册；同 ID 换代只更新投递目标。
+        let changed = self.bindings.keys().any(|key| {
+            previous.is_some_and(|(_, old)| old.contains_key(key)) != commands.contains_key(key)
+        });
+        if commands.is_empty() {
+            self.commands.remove(&plugin);
+        } else {
+            self.commands.insert(plugin, (generation, commands));
+        }
+        changed
+    }
+
+    fn target(&self, key: &str) -> Option<Target> {
+        Some(match key {
+            PREFERENCES => Target::Preferences,
+            PAUSE => Target::Pause,
+            _ => {
+                let (plugin, _) = key.split_once('.')?;
+                let (plugin, (generation, commands)) = self.commands.get_key_value(plugin)?;
+                match commands.get(key)? {
+                    CommandTarget::Activity(id) => Target::Toggle(ActivityId {
+                        plugin: plugin.clone(),
+                        id: id.clone(),
+                    }),
+                    CommandTarget::Action(id) => Target::Action {
+                        plugin: plugin.clone(),
+                        generation: *generation,
+                        id: id.clone(),
+                    },
                 }
             }
+        })
+    }
+
+    fn register(
+        &mut self,
+        requested: Hotkey,
+        next: &Registrations<R>,
+        mut register: impl FnMut(i32, Hotkey) -> Result<R>,
+    ) -> Option<(i32, Rc<R>)> {
+        if let Some((key, id, guard)) = &self.reserved
+            && *key == requested
+        {
+            return Some((*id, guard.clone()));
         }
+        // Windows 应用 ID 范围 1..=0xbfff。避免复用仍在队列中的旧消息。
+        for _ in 1..=0xbfff {
+            self.next = self.next % 0xbfff + 1;
+            if !self
+                .reserved
+                .as_ref()
+                .is_some_and(|(_, id, _)| *id == self.next)
+                && !self
+                    .active
+                    .values()
+                    .chain(next.values())
+                    .any(|(id, _, _)| *id == self.next)
+            {
+                return register(self.next, requested)
+                    .ok()
+                    .map(|guard| (self.next, Rc::new(guard)));
+            }
+        }
+        None
+    }
+
+    pub fn reserve(
+        &mut self,
+        key: &str,
+        requested: Hotkey,
+        register: impl FnMut(i32, Hotkey) -> Result<R>,
+    ) -> HotkeyStatus {
+        // 静态操作可离线设置，也必须探测系统占用；应用配置时离线路由不会持有注册。
+        if activity_binding(key).is_some() && self.target(key).is_none() {
+            return HotkeyStatus::Disabled;
+        }
+        let registration = self
+            .active
+            .get(&requested)
+            .map(|(id, _, guard)| (*id, guard.clone()))
+            .or_else(|| self.register(requested, &BTreeMap::new(), register));
+        let Some((id, guard)) = registration else {
+            let active = self
+                .active
+                .iter()
+                .find_map(|(&k, (_, owner, _))| (owner.as_ref() == key).then_some(k));
+            return HotkeyStatus::Conflict { requested, active };
+        };
+        self.reserved = Some((requested, id, guard));
         HotkeyStatus::Registered(requested)
     }
 
-    pub fn matches(&self, msg: &MSG) -> bool {
-        self.active.as_ref().is_some_and(|(id, key, _)| {
-            msg.message == WM_HOTKEY
-                && msg.wParam.0 == *id as usize
+    pub fn release_reservation(&mut self) {
+        self.reserved = None;
+    }
+
+    pub fn apply(
+        &mut self,
+        bindings: Bindings,
+        mut register: impl FnMut(i32, Hotkey) -> Result<R>,
+    ) -> Statuses {
+        let mut status = Statuses::new();
+        let mut next = BTreeMap::new();
+        for (key, config) in &bindings {
+            if !config.enabled || self.target(key).is_none() {
+                continue;
+            }
+            let requested = config.binding;
+            // 内部重新分配直接转移注册；新键先注册再释放旧键，失败仍可退回。
+            let registration = self
+                .active
+                .remove(&requested)
+                .map(|(id, _, guard)| (id, guard))
+                .or_else(|| self.register(requested, &next, &mut register));
+            let result = if let Some((id, guard)) = registration {
+                next.insert(requested, (id, key.clone(), guard));
+                HotkeyStatus::Registered(requested)
+            } else {
+                let active = self.active.iter().find_map(|(&old, (_, owner, _))| {
+                    (owner == key && !bindings.values().any(|c| c.binding == old)).then_some(old)
+                });
+                if let Some(old) = active {
+                    next.insert(old, self.active.remove(&old).expect("原注册仍有效"));
+                }
+                HotkeyStatus::Conflict { requested, active }
+            };
+            status.insert(key.clone(), result);
+        }
+        self.active = next;
+        self.bindings = bindings;
+        status
+    }
+
+    pub fn matched(&self, msg: &MSG) -> Option<(Hotkey, Target)> {
+        if msg.message != WM_HOTKEY {
+            return None;
+        }
+        self.active.iter().find_map(|(&key, (id, owner, _))| {
+            if msg.wParam.0 == *id as usize
                 && (msg.lParam.0 as u32 >> 16) == key.vk()
                 && (msg.lParam.0 as u32 & 0xffff & !MOD_NOREPEAT.0) == key.modifiers()
+            {
+                Some((key, self.target(owner)?))
+            } else {
+                None
+            }
         })
+    }
+
+    pub fn trigger(&mut self, target: &Target) -> u64 {
+        self.serial += 1;
+        self.grant = match target {
+            Target::Action { generation, .. } => Some((*generation, foreground_window())),
+            _ => None,
+        };
+        self.serial
+    }
+
+    pub fn cancel_expand(&mut self) {
+        self.grant = None;
+    }
+
+    pub fn allow_expand(&mut self, id: &ActivityId, generation: u64, serial: u64) -> bool {
+        // 迟到的回调不能覆盖后续操作，也不能在用户切走前台后弹出。
+        serial == self.serial
+            && self
+                .commands
+                .get(&id.plugin)
+                .is_some_and(|(g, _)| *g == generation)
+            && self.grant.take() == Some((generation, foreground_window()))
     }
 }
 
@@ -139,6 +332,74 @@ pub(super) fn foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
+const RECORDING: windows::core::PCWSTR = windows::core::w!("NodeLane.Island.Recording");
+const THROUGH: windows::core::PCWSTR = windows::core::w!("NodeLane.Island.RecordedThrough");
+
+/// 录制中仍持有系统注册，已被 Windows 截走的组合键通过偏好快照回传。
+/// 序号和结束时刻都留在宿主输入窗，切换前台、关闭偏好窗也不丢失录制边界。
+pub struct Recording(HWND, pub u64);
+
+impl Recording {
+    pub fn begin(input: u64) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        // 子进程重开时，宿主快照可能还带有上个窗口的最后一次录制结果。
+        let id = (u64::from(std::process::id()) << 32) | SERIAL.fetch_add(1, Ordering::Relaxed);
+        let window = HWND(input as _);
+        if !window.is_invalid() {
+            // SAFETY: 输入窗由启动偏好进程的宿主提供，属性仅保存非零序号，不传指针。
+            unsafe { SetPropW(window, RECORDING, Some(HANDLE(id as *mut _)))? };
+        }
+        Ok(Self(window, id))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && recording(self.0) == self.1 {
+            finish_recording(self.0);
+        }
+    }
+}
+
+fn recording(window: HWND) -> u64 {
+    // SAFETY: 读取宿主输入窗的序号，不解引用跨进程数据。
+    unsafe { GetPropW(window, RECORDING).0 as u64 }
+}
+
+pub(super) fn finish_recording(window: HWND) {
+    // 先写截止时刻再撤序号，宿主按相反顺序读取，不能出现两者都看不到的空隙。
+    // SAFETY: 只更新宿主输入窗的标量属性，窗口销毁时由系统释放。
+    unsafe {
+        if recording(window) != 0 {
+            let _ = SetPropW(window, THROUGH, Some(HANDLE(GetTickCount64() as _)));
+            let _ = RemovePropW(window, RECORDING);
+        }
+    }
+}
+
+pub(super) fn intercepted(msg: &MSG, capture: impl FnOnce(u64)) -> bool {
+    let id = recording(msg.hwnd);
+    // SAFETY: 窗口属性为开机毫秒数，前台窗口仅用于核对录制进程。
+    unsafe {
+        let through = GetPropW(msg.hwnd, THROUGH).0 as u64;
+        let now = GetTickCount64();
+        // MSG.time 为低 32 位。与取消同一时钟刻度的积压消息也不能执行或送给下一次录制。
+        let age = (now as u32).wrapping_sub(msg.time);
+        if through != 0 && now.saturating_sub(u64::from(age)) <= through {
+            return true;
+        }
+        if id != 0 {
+            let mut pid = 0;
+            GetWindowThreadProcessId(foreground_window(), Some(&mut pid));
+            if pid == (id >> 32) as u32 {
+                capture(id);
+            }
+        }
+    }
+    id != 0
+}
+
 fn request_foreground(hwnd: HWND) -> bool {
     #[cfg(test)]
     if tests::DENY_FOREGROUND.get() {
@@ -169,8 +430,7 @@ impl KeyboardFocus {
             properties: None,
             button: None,
         };
-        // SAFETY: Called on the input HWND's owning thread in response to the hotkey.
-        // SetFocus can return NULL on success when there was no previous focus.
+        // SAFETY: 仅输入窗所属线程在导航或编辑时借焦点。此前无焦点时 SetFocus 成功也可返回 NULL。
         unsafe {
             if request_foreground(input) {
                 focus.previous = previous;
@@ -310,6 +570,7 @@ pub(super) fn navigation_key(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use island_core::HotkeyConfig;
     use std::cell::Cell;
 
     thread_local! {
@@ -352,6 +613,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn expansion_grant_expires_on_focus_change_new_trigger_or_reload() {
+        let mut keys = Hotkeys::<()>::default();
+        let plugin: Arc<str> = "timer".into();
+        let id = ActivityId::new("timer", "main");
+        let commands = Arc::new(CommandTargets::from([(
+            "timer.start@a".into(),
+            CommandTarget::Action("start".into()),
+        )]));
+        keys.commands(plugin.clone(), 1, commands.clone());
+        let action = keys.target("timer.start@a").unwrap();
+        assert!(keys.target("timer.start@b").is_none());
+        FOREGROUND.set(Some(HWND::default()));
+        let serial = keys.trigger(&action);
+        FOREGROUND.set(Some(HWND(1 as _)));
+        assert!(!keys.allow_expand(&id, 1, serial));
+        let serial = keys.trigger(&action);
+        keys.trigger(&Target::Pause);
+        assert!(!keys.allow_expand(&id, 1, serial));
+        let serial = keys.trigger(&action);
+        assert!(keys.allow_expand(&id, 1, serial));
+        assert!(!keys.allow_expand(&id, 1, serial));
+        let serial = keys.trigger(&action);
+        keys.commands(plugin.clone(), 2, commands);
+        assert!(!keys.allow_expand(&id, 1, serial));
+        keys.commands(plugin.clone(), 1, Arc::default());
+        assert!(keys.target("timer.start@a").is_some());
+        keys.commands(plugin, 3, Arc::default());
+        assert!(keys.target("timer.start@a").is_none());
+        FOREGROUND.set(None);
+    }
+
+    #[test]
     fn registration_keeps_the_old_binding_until_the_replacement_succeeds() {
         struct Guard<'a>(&'a Cell<u8>);
         impl Drop for Guard<'_> {
@@ -365,56 +658,60 @@ pub(super) mod tests {
             Ok(Guard(&live))
         };
         let mut keys = Hotkeys::default();
-        let original = HotkeyConfig::default();
+        let bindings = |c| Bindings::from([(PREFERENCES.into(), c)]);
+        let original = HotkeyConfig {
+            enabled: true,
+            binding: "Ctrl+Alt+P".parse().unwrap(),
+        };
         let replacement = HotkeyConfig {
             binding: "Ctrl+Alt+Space".parse().unwrap(),
             ..original
         };
         assert_eq!(
-            keys.apply(original, register),
+            keys.apply(bindings(original), register)[PREFERENCES],
             HotkeyStatus::Registered(original.binding)
         );
-        assert!(keys.matches(&message(1, original.binding)));
-        let conflict = keys.apply(replacement, |_, _| {
+        assert!(keys.matched(&message(1, original.binding)).is_some());
+        let conflict = keys.apply(bindings(replacement), |_, _| {
             assert_eq!(live.get(), 1);
             Err(windows::core::Error::from_hresult(
                 ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult(),
             ))
         });
         assert_eq!(
-            conflict,
+            conflict[PREFERENCES],
             HotkeyStatus::Conflict {
                 requested: replacement.binding,
                 active: Some(original.binding)
             }
         );
-        assert!(keys.matches(&message(1, original.binding)));
+        assert!(keys.matched(&message(1, original.binding)).is_some());
         assert_eq!(
-            keys.apply(original, |_, _| unreachable!()),
+            keys.apply(bindings(original), |_, _| unreachable!())[PREFERENCES],
             HotkeyStatus::Registered(original.binding)
         );
         assert_eq!(
-            keys.apply(replacement, |id, key| {
+            keys.apply(bindings(replacement), |id, key| {
                 assert_eq!(live.get(), 1);
                 register(id, key)
-            }),
+            })[PREFERENCES],
             HotkeyStatus::Registered(replacement.binding)
         );
         assert_eq!(live.get(), 1);
-        assert!(!keys.matches(&message(1, original.binding)));
-        assert!(!keys.matches(&message(2, original.binding)));
-        assert!(keys.matches(&message(2, replacement.binding)));
-        assert_eq!(
+        assert!(keys.matched(&message(1, original.binding)).is_none());
+        assert!(keys.matched(&message(2, original.binding)).is_none());
+        assert!(keys.matched(&message(3, replacement.binding)).is_some());
+        assert!(
             keys.apply(
-                HotkeyConfig {
+                bindings(HotkeyConfig {
                     enabled: false,
                     ..replacement
-                },
+                }),
                 |_, _| unreachable!()
-            ),
-            HotkeyStatus::Disabled
+            )
+            .is_empty()
         );
         assert_eq!(live.get(), 0);
-        assert!(!keys.matches(&message(2, replacement.binding)));
+        assert!(keys.matched(&message(3, replacement.binding)).is_none());
     }
 }

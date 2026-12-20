@@ -16,6 +16,7 @@ const FOCUS_DESKTOP: &str = "ISLAND_TEST_FOCUS_DESKTOP";
 const READY: u32 = WM_APP + 40;
 const SENT: u32 = WM_APP + 41;
 const CLOAK: u32 = WM_APP + 42;
+const RECORD: u32 = WM_APP + 43;
 const EMIT: u32 = WM_APP + 50;
 const THREAD_MESSAGES: HWND = HWND(-1isize as *mut _);
 const EVENTS: [u32; 5] = [
@@ -96,6 +97,7 @@ fn serve(parent: HWND) -> Result<(), Error> {
         window.visible(true);
     }
     post(parent, READY, window.0.0 as usize, sibling.0.0 as isize)?;
+    let mut recording = None;
     let mut msg = MSG::default();
     loop {
         // SAFETY: Retrieve messages for the two windows owned by this thread.
@@ -104,7 +106,15 @@ fn serve(parent: HWND) -> Result<(), Error> {
             0 => return Ok(()),
             _ => {}
         }
-        if msg.hwnd == window.0 && msg.message == CLOAK {
+        if msg.hwnd == window.0 && msg.message == RECORD {
+            // 与偏好进程一样，跨进程标记宿主输入窗，回执只携带录制序号。
+            drop(recording.take());
+            if msg.wParam.0 != 0 {
+                recording = Some(keyboard::Recording::begin(parent.0 as u64)?);
+            }
+            let id = recording.as_ref().map_or(0, |r| r.1);
+            post(parent, SENT, id as usize, RECORD as isize)?;
+        } else if msg.hwnd == window.0 && msg.message == CLOAK {
             use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
             let value = BOOL(msg.wParam.0 as i32);
             // SAFETY: DWM 只允许窗口所属进程设置 DWMWA_CLOAK，传入一个有效 BOOL。
@@ -215,6 +225,13 @@ impl Source {
         post(self.window, CLOAK, enabled as usize, 0)?;
         assert_eq!(receive(self.parent, SENT, SENT).lParam.0, CLOAK as isize);
         Ok(())
+    }
+
+    pub(super) fn record(&self, enabled: bool) -> Result<u64, Error> {
+        post(self.window, RECORD, enabled as usize, 0)?;
+        let sent = receive(self.parent, SENT, SENT);
+        assert_eq!(sent.lParam.0, RECORD as isize);
+        Ok(sent.wParam.0 as u64)
     }
 }
 

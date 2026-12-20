@@ -323,6 +323,8 @@ fn the_single_expansion_queues_banners_and_respects_channel_and_generation_chang
     child.click(child.center(Anchor::Dock));
     assert!(sync(&mut h, &mut child, point));
     h.input(alert("banner", "alert"));
+    h.input(Input::OpenActivity(id("missing"), true));
+    assert_eq!(h.stage.transient(), Some(&id("a")));
     assert!(h.stage.arbiter().decision().expanded.is_none());
     h.input(Input::OutsideDown);
     assert_eq!(

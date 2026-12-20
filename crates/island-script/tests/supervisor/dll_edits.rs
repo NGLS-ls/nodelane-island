@@ -65,7 +65,18 @@ fn dll_rebuilt_during_invalid_configuration_is_reloaded_on_recovery() {
     let valid = "auto_hide_dock = false";
     fs::write(&config, valid).unwrap();
     let rt = Runtime::open(&root.0);
-    rt.until_upserts(&[("native", 1), ("untouched", 15)]);
+    // 活动首帧可早于入口返回，收齐两代初始化后的快捷键目录再检查静默期。
+    let initial = rt.until_upserts(&[("native", 1), ("untouched", 15)]);
+    let mut pending = vec!["native", "untouched"];
+    let mut ready = |i: &Input| {
+        if let Input::Commands(id, _, _) = i {
+            pending.retain(|plugin| *plugin != id.as_ref());
+        }
+        pending.is_empty()
+    };
+    if !initial.iter().any(&mut ready) {
+        rt.until(ready);
+    }
     let generation = |id| rt.routes.generation(id).unwrap().handle;
     let old = generation("native");
     let untouched = generation("untouched");

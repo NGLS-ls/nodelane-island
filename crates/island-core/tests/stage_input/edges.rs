@@ -232,12 +232,30 @@ fn dock_whole_drag_saves_on_release_only_and_cancel_restores_idle() {
     }
 }
 
+// 落点在任务栏内、胶囊吸附框外，用来区分同侧排队和主动合体。
+const LEFT_DROP: Point = Point::new(-270., 1050.);
+const RIGHT_DROP: Point = Point::new(1500., 1050.);
+
 fn taskbar(left_width: f32) -> Vec<Taskbar> {
     vec![Taskbar {
         bounds: Rect::new(-320., 1032., 1920., 48.),
         left: -190.0..(-190. + left_width),
         right: 1146.0..1330.,
     }]
+}
+
+fn drop_activity(h: &mut Host, name: &str, to: Point) {
+    h.upsert(snapshot(name, 1));
+    h.ticks(180);
+    h.input(left_down(h.segment_center(name)));
+    h.input(Input::Up(to));
+    h.ticks(180);
+}
+
+fn parked(h: &Host, name: &str) -> bool {
+    h.blob(&BlobId::Anchor(h.anchor(name)))
+        .taskbar_slot
+        .is_some()
 }
 
 fn crowded_taskbar(reduced: bool) -> Host {
@@ -252,23 +270,25 @@ fn crowded_taskbar(reduced: bool) -> Host {
 #[test]
 fn taskbar_preview_commit_cancellation_and_drag_out_are_distinct() {
     let mut h = Host::new(false);
-    h.stage.set_taskbars(taskbar(510.));
     h.ticks(180);
-    let left = Point::new(-270., 1050.);
-    let right = Point::new(1500., 1060.);
     h.input(Input::Down(h.center(Anchor::Dock), Gesture::Right));
-    h.input(Input::Move(left));
-    near(h.blob(&DOCK).contour.rect().x, -182.);
-    h.ticks(180);
-    near(h.center(Anchor::Dock).y, 1056.);
+    h.input(Input::Move(LEFT_DROP));
     assert_eq!(h.stage.committed_dock_position(), DockPosition::TopCenter);
     assert!(h.stage.drain_events().next().is_none());
-    h.input(Input::Up(right));
-    h.ticks(180);
-    near(h.blob(&DOCK).contour.rect().right(), 1322.);
+    // 松手早于首份测量，也必须记住侧别；只有实测通过才能进入任务栏。
+    h.input(Input::Up(RIGHT_DROP));
     assert_eq!(dock_drop(&mut h), DockPosition::TaskbarRight);
+    assert!(h.blob(&DOCK).contour.rect().bottom() < viewport().work.bottom());
+    h.stage.set_taskbars(taskbar(510.));
+    near(h.blob(&DOCK).contour.rect().right(), 1322.);
     h.input(Input::Down(h.center(Anchor::Dock), Gesture::AltLeft));
-    h.input(Input::Move(left));
+    h.input(Input::Move(LEFT_DROP));
+    // 捕获中工作区改变，指针未再移动也要释放旧空隙、恢复预览。
+    let mut resized = viewport();
+    resized.work.height -= 16.;
+    h.input(Input::Viewport(resized));
+    assert!(h.blob(&DOCK).contour.rect().bottom() <= resized.work.bottom());
+    h.input(Input::Viewport(viewport()));
     near(h.blob(&DOCK).contour.rect().x, -182.);
     h.input(Input::Key(NavigationKey::Escape));
     near(h.blob(&DOCK).contour.rect().right(), 1322.);
@@ -284,6 +304,184 @@ fn taskbar_preview_commit_cancellation_and_drag_out_are_distinct() {
         }
     );
     assert!(h.stage.taskbar_slot().is_none());
+}
+
+#[test]
+fn detached_taskbar_preview_switches_sides_and_waits_for_measurement() {
+    let mut h = Host::new(false);
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    h.begin_drag(Anchor::Dock, LEFT_DROP);
+    assert!(h.stage.watches_taskbar());
+    // 首次测量晚于指针移动；不再移动也要预览，不能提前写 Placement。
+    h.stage.set_taskbars(taskbar(184.));
+    let timer = h.anchor("timer");
+    let left = h.center(timer);
+    assert!(parked(&h, "timer"));
+    let threshold = viewport().work.midpoint().x + 8.;
+    h.input(Input::Move(Point::new(threshold, LEFT_DROP.y)));
+    assert_eq!(h.center(timer), left);
+    h.input(Input::Move(RIGHT_DROP));
+    let right = h.center(timer);
+    assert!(right.x > viewport().work.midpoint().x);
+    // 左侧挤满时，指针进出空隙都应即刻显示落点，包括从桌面首次拖入。
+    h.stage.set_taskbars(taskbar(183.));
+    h.input(Input::Move(Point::new(400., 500.)));
+    h.input(Input::Move(LEFT_DROP));
+    assert!(!parked(&h, "timer"));
+    h.stage.set_taskbars(taskbar(184.));
+    assert_eq!(h.center(timer), left);
+    h.input(Input::Move(RIGHT_DROP));
+    // 缩放后任务栏低于紧凑高度，仍可松手记住右侧。
+    let mut short = viewport();
+    short.work.height += 16.;
+    let mut bars = taskbar(184.);
+    bars[0].bounds.y = short.work.bottom();
+    bars[0].bounds.height = short.monitor.bottom() - short.work.bottom();
+    h.input(Input::Viewport(short));
+    h.stage.set_taskbars(bars);
+    assert!(h.stage.drain_events().next().is_none());
+    h.input(Input::Up(RIGHT_DROP));
+    assert!(h.take_placement().placement.taskbar && h.stage.watches_taskbar());
+    assert!(!parked(&h, "timer"));
+    h.input(Input::Viewport(viewport()));
+    h.stage.set_taskbars(taskbar(184.));
+    assert_eq!(h.center(timer), right);
+    h.click(h.center(timer));
+    h.ticks(180);
+    let card = h.blob(&BlobId::Expanded(timer)).contour.rect();
+    assert!(card.bottom() <= viewport().work.bottom());
+    h.input(Input::OutsideDown);
+    h.ticks(180);
+    h.begin_drag(timer, LEFT_DROP);
+    h.input(Input::Key(NavigationKey::Escape));
+    h.ticks(180);
+    assert_eq!(h.center(timer), right);
+    assert!(h.stage.drain_events().next().is_none());
+    let away = Point::new(400., 500.);
+    h.begin_drag(timer, Point::new(away.x, viewport().work.bottom() - 1.));
+    assert!(h.blob(&BlobId::Anchor(timer)).contour.rect().bottom() <= viewport().work.bottom());
+    h.input(Input::Up(away));
+    h.ticks(180);
+    assert!(!h.take_placement().placement.taskbar && !h.stage.watches_taskbar());
+    near(h.center(timer).distance(away), 0.);
+    assert_eq!(h.ticks(60), 0);
+}
+
+#[test]
+fn taskbar_allows_one_capsule_per_side_and_merges_only_at_the_pointer() {
+    let mut h = Host::new(true);
+    h.stage.set_taskbars(taskbar(184.));
+    drop_activity(&mut h, "first", LEFT_DROP);
+    drop_activity(&mut h, "other", RIGHT_DROP);
+    drop_activity(&mut h, "waiting", LEFT_DROP);
+    assert!(parked(&h, "first") && parked(&h, "other"));
+    assert!(!parked(&h, "waiting"));
+    let waiting = h.center(h.anchor("waiting"));
+    let contour = |name| h.blob(&BlobId::Anchor(h.anchor(name))).contour;
+    near(contour_gap(contour("first"), contour("waiting")), 16.);
+    h.begin_drag(h.anchor("first"), Point::new(300., 300.));
+    h.input(Input::Key(NavigationKey::Escape));
+    assert!(parked(&h, "first") && !parked(&h, "waiting"));
+    assert_eq!(h.center(h.anchor("waiting")), waiting);
+    h.input(Input::DockPosition(DockPosition::TaskbarLeft));
+    assert!(!parked(&h, "first") && parked(&h, "other"));
+    h.input(Input::DockPosition(DockPosition::TopCenter));
+    assert!(parked(&h, "first") && !parked(&h, "waiting"));
+    let target = h.center(h.anchor("first"));
+    h.input(left_down(h.segment_center("other")));
+    h.input(Input::Up(target));
+    h.ticks(180);
+    assert_eq!(h.anchor("first"), h.anchor("other"));
+    assert!(parked(&h, "first") && !parked(&h, "waiting"));
+    let merged = BlobId::Anchor(h.anchor("first"));
+    assert!(h.blob(&merged).contour.rect().width <= 168.);
+    h.input(Input::Down(h.center(h.anchor("first")), Gesture::Right));
+    h.input(Input::Up(RIGHT_DROP));
+    h.ticks(180);
+    near(h.blob(&merged).contour.rect().right(), 1322.);
+    assert_eq!(h.center(h.anchor("waiting")), target);
+    assert_eq!(h.ticks(60), 0);
+}
+
+#[test]
+fn releasing_a_taskbar_slot_restores_the_displaced_bottom_capsule() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    drop_activity(
+        &mut h,
+        "bottom",
+        Point::new(-98., viewport().work.bottom() - 1.),
+    );
+    h.upsert(snapshot("timer", 1));
+    h.ticks(180);
+    let bottom = h.anchor("bottom");
+    let original = h.center(bottom);
+    for cancel in [true, false] {
+        h.begin_drag(Anchor::Dock, LEFT_DROP);
+        h.ticks(180);
+        assert_ne!(h.center(bottom), original);
+        if cancel {
+            h.input(Input::Key(NavigationKey::Escape));
+        } else {
+            h.input(Input::Up(LEFT_DROP));
+            h.input(Input::ReturnMembers(vec![id("timer")]));
+        }
+        h.ticks(180);
+        near(h.center(bottom).distance(original), 0.);
+    }
+}
+
+#[test]
+fn taskbar_queue_survives_a_side_change_and_reverse_publication() {
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    drop_activity(&mut h, "a", RIGHT_DROP);
+    drop_activity(&mut h, "b", LEFT_DROP);
+    h.begin_drag(h.anchor("a"), LEFT_DROP);
+    h.input(Input::Up(LEFT_DROP));
+    let Some(StageEvent::Placements(saved)) = h.stage.drain_events().last() else {
+        panic!("未保存停放顺序");
+    };
+    let mut h = Host::new(false);
+    h.stage.set_taskbars(taskbar(184.));
+    for group in saved {
+        h.input(Input::Restore(group));
+    }
+    for name in ["a", "b"] {
+        h.upsert(snapshot(name, 1));
+        h.ticks(180);
+    }
+    assert!(parked(&h, "b") && !parked(&h, "a"));
+    h.input(Input::Command(HostCommand::End(id("b"))));
+    assert!(parked(&h, "a"));
+    h.upsert(snapshot("b", 1));
+    assert!(parked(&h, "b"));
+}
+
+#[test]
+fn taskbar_merge_checks_the_pointer_even_above_the_taskbar() {
+    // 快速松手和液桥接上后都只认指针；吸附框上缘在工作区内。
+    for frames in [0, 180] {
+        let mut h = Host::new(false);
+        h.stage.set_taskbars(taskbar(184.));
+        drop_activity(&mut h, "b", LEFT_DROP);
+        h.upsert(snapshot("c", 1));
+        h.ticks(180);
+        let b = BlobId::Anchor(h.anchor("b"));
+        let target = h.blob(&b).contour.rect().outset(16.);
+        let at = |dy| Point::new(target.midpoint().x, target.y + dy);
+        let dock = h.center(Anchor::Dock);
+        h.input(left_down(Point::new(dock.x, dock.y - 15.)));
+        h.input(Input::Move(at(-1.)));
+        h.ticks(frames);
+        h.input(Input::Up(at(-1.)));
+        h.ticks(180);
+        assert_ne!(h.anchor("c"), h.anchor("b"));
+        h.begin_drag(h.anchor("c"), at(1.));
+        h.input(Input::Up(at(1.)));
+        assert_eq!(h.anchor("c"), h.anchor("b"));
+    }
 }
 
 #[test]
@@ -460,6 +658,7 @@ fn taskbar_accepts_return_by_pointer_and_attaches_expansion_inside_work_area() {
     h.ticks(180);
     let away = Point::new(550., 640.);
     h.begin_drag(Anchor::Dock, away);
+    assert!(h.detached().next().unwrap().contour.rect().bottom() <= viewport().work.bottom());
     h.input(Input::Up(away));
     h.ticks(180);
     assert_eq!(h.detached().count(), 1);

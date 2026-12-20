@@ -1,5 +1,6 @@
+use crate::keyboard::Statuses;
 use crate::{Error, HotkeyStatus};
-use island_core::{HotkeyConfig, activity::HostCommand, stage::Input};
+use island_core::{Hotkey, activity::HostCommand, hotkey::Bindings, stage::Input};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -24,16 +25,24 @@ pub(crate) const CAPACITY: usize = 64;
 pub struct InputSender {
     queue: SyncSender<Message>,
     wake: Arc<Wake>,
+    pub(crate) hotkey_input: u64,
 }
 
 pub(crate) enum Message {
     Input(Input),
-    ApplyHotkey(HotkeyConfig, SyncSender<Result<HotkeyStatus, Error>>),
+    ReserveHotkey(Arc<str>, Hotkey, SyncSender<Result<HotkeyStatus, Error>>),
+    FinishHotkeys(Option<Bindings>),
 }
 
 #[derive(Default)]
 struct HotkeyState {
-    status: HotkeyStatus,
+    status: Arc<Statuses>,
+    captured: Option<(u64, Hotkey)>,
+    notify: Option<Weak<dyn Fn() + Send + Sync>>,
+}
+
+struct DisplayState {
+    generation: u64,
     notify: Option<Weak<dyn Fn() + Send + Sync>>,
 }
 
@@ -42,6 +51,7 @@ struct Wake {
     ui: ThreadId,
     quitting: AtomicBool,
     hotkey: Mutex<HotkeyState>,
+    displays: Mutex<DisplayState>,
     monitor_point: Arc<Mutex<(i32, i32)>>,
 }
 
@@ -54,12 +64,21 @@ impl Wake {
 }
 
 impl InputSender {
-    pub fn hotkey_status(&self) -> HotkeyStatus {
+    pub fn hotkey_status(&self) -> Arc<Statuses> {
         self.wake
             .hotkey
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .status
+            .clone()
+    }
+
+    pub fn captured_hotkey(&self) -> Option<(u64, Hotkey)> {
+        self.wake
+            .hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .captured
     }
 
     /// 在偏好窗口存续期间订阅注册状态变化。新订阅替换旧订阅，回调在 UI 线程只负责唤醒。
@@ -77,8 +96,31 @@ impl InputSender {
         notify
     }
 
+    pub fn display_generation(&self) -> u64 {
+        self.wake
+            .displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// 在偏好窗口存续期间订阅显示器拓扑变化。新订阅替换旧订阅，回调在 UI 线程只负责唤醒。
+    #[must_use = "保留订阅直至偏好窗口关闭"]
+    pub fn subscribe_displays(
+        &self,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> impl Drop + Send + Sync + 'static {
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
+        self.wake
+            .displays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify = Some(Arc::downgrade(&notify));
+        notify
+    }
+
     /// 仅限后台线程。与配置热改按同一队列顺序注册，独立应答避免读到下一次请求的结果。
-    pub fn apply_hotkey(&self, config: HotkeyConfig) -> Result<HotkeyStatus, Error> {
+    pub fn reserve_hotkey(&self, key: Arc<str>, binding: Hotkey) -> Result<HotkeyStatus, Error> {
         if thread::current().id() == self.wake.ui {
             return Err(Error::Check(
                 "cannot wait for hotkey registration on the UI thread",
@@ -88,10 +130,20 @@ impl InputSender {
             return Err(Error::Check("UI shutting down"));
         }
         let (reply, result) = mpsc::sync_channel(1);
-        self.enqueue(Message::ApplyHotkey(config, reply))?;
-        result
+        self.enqueue(Message::ReserveHotkey(key, binding, reply))?;
+        let status = result
             .recv()
-            .map_err(|_| Error::Check("UI input queue closed"))?
+            .map_err(|_| Error::Check("UI input queue closed"))??;
+        // 静态操作允许离线设置；活动在确认后退役时不能接管原命令的键。
+        if status == HotkeyStatus::Disabled {
+            return Err(Error::Check("活动暂未发布，请重新选择"));
+        }
+        Ok(status)
+    }
+
+    /// 受理后一次性切换所有路由；受理失败只撤销预注册，不重放可能已经过期的配置。
+    pub fn finish_hotkeys(&self, config: Option<Bindings>) -> Result<(), Error> {
+        self.enqueue(Message::FinishHotkeys(config))
     }
 
     /// 当前目标显示器工作区内的物理屏幕点，可直接用于 MonitorFromPoint。
@@ -161,16 +213,50 @@ impl InputReceiver {
         Ok(())
     }
 
-    pub fn publish_hotkey(&self, status: HotkeyStatus) {
+    pub fn publish_conflict(&self, key: Arc<str>, conflict: HotkeyStatus) {
+        let mut status = self
+            .wake
+            .hotkey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .as_ref()
+            .clone();
+        status.insert(key, conflict);
+        self.publish_hotkey(status);
+    }
+
+    pub fn publish_hotkey(&self, status: Statuses) {
         let mut state = self.wake.hotkey.lock().unwrap_or_else(|e| e.into_inner());
-        if state.status != status {
-            state.status = status;
+        if *state.status != status {
+            state.status = Arc::new(status);
             let notify = state.notify.as_ref().and_then(Weak::upgrade);
             // 回调可重新读取 hotkey_status；窗口关闭后弱引用自然失效。
             drop(state);
             if let Some(notify) = notify {
                 notify();
             }
+        }
+    }
+
+    pub fn capture_hotkey(&self, id: u64, binding: Hotkey) {
+        let mut state = self.wake.hotkey.lock().unwrap_or_else(|e| e.into_inner());
+        state.captured = Some((id, binding));
+        let notify = state.notify.as_ref().and_then(Weak::upgrade);
+        drop(state);
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    pub fn notify_displays(&self) {
+        let notify = {
+            let mut state = self.wake.displays.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1).max(1);
+            state.notify.as_ref().and_then(Weak::upgrade)
+        };
+        if let Some(notify) = notify {
+            notify();
         }
     }
 
@@ -195,6 +281,10 @@ pub(crate) fn channel(
         ui: thread::current().id(),
         quitting: AtomicBool::new(false),
         hotkey: Mutex::default(),
+        displays: Mutex::new(DisplayState {
+            generation: 1,
+            notify: None,
+        }),
         monitor_point: monitor_point.clone(),
     });
     let (queue, rx) = mpsc::sync_channel(CAPACITY);
@@ -202,6 +292,7 @@ pub(crate) fn channel(
         InputSender {
             queue,
             wake: wake.clone(),
+            hotkey_input: 0,
         },
         InputReceiver { queue: rx, wake },
     ))

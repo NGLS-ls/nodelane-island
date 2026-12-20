@@ -10,7 +10,8 @@ use crate::{
     watch::{Change, Changes, Notifications, Wake, WatchSet},
 };
 use island_core::{
-    DockPosition, HotkeyConfig, IslandScale, MinimalThreshold, MonitorPolicy,
+    DockPosition, IslandScale, MinimalThreshold, MonitorPolicy,
+    hotkey::Bindings,
     stage::{HidePolicy, Input, ReducedMotionPolicy},
 };
 use std::{
@@ -362,7 +363,7 @@ struct Coordinator {
     minimal_threshold: Option<MinimalThreshold>,
     reduced_motion: Option<ReducedMotionPolicy>,
     hide_policy: Option<HidePolicy>,
-    hotkey: Option<HotkeyConfig>,
+    hotkey: Option<Bindings>,
 }
 
 struct Launch {
@@ -553,8 +554,7 @@ impl Coordinator {
                     tracing::warn!(%error, "keeping last valid keyboard shortcut");
                 }
             })
-            .ok()
-            .copied();
+            .ok();
         self.update_hotkey(hotkey, config_changed);
         let out = &self.host.out;
         if self.auto_hide_dock.replace(found.auto_hide_dock) != Some(found.auto_hide_dock) {
@@ -671,12 +671,18 @@ impl Coordinator {
             )));
     }
 
-    fn update_hotkey(&mut self, requested: Option<HotkeyConfig>, config_changed: bool) {
-        let hotkey = requested.or(self.hotkey).unwrap_or_default();
+    fn update_hotkey(&mut self, requested: Option<&Bindings>, config_changed: bool) {
+        let changed =
+            self.hotkey.is_none() || requested.is_some() && requested != self.hotkey.as_ref();
+        if changed {
+            self.hotkey = Some(requested.cloned().unwrap_or_default());
+        }
         // 注册冲突时 Win32 仍持有旧键。保存配置或重载全部时重发有效请求，由 Win32 按实际绑定去重。
-        let retry = config_changed && requested.is_some_and(|c| c.enabled);
-        if self.hotkey.replace(hotkey) != Some(hotkey) || retry {
-            self.host.out.control(Input::Hotkey(hotkey));
+        let retry = config_changed && requested.is_some_and(|b| b.values().any(|c| c.enabled));
+        if (changed || retry)
+            && let Some(hotkey) = &self.hotkey
+        {
+            self.host.out.control(Input::Hotkeys(hotkey.clone()));
         }
     }
 

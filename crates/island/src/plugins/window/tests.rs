@@ -562,6 +562,8 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
             && p.overrides.get("live").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("second").and_then(|o| o.resident) == Some(Residency::OnDemand)
             && p.overrides.get("notice").and_then(|o| o.level) == Some(InterruptionLevel::Prominent)
+            && !s.environment.monitors.is_empty()
+            && s.environment.monitors[0].primary
             && s.environment.monitor_policy == MonitorPolicy::Foreground
             && s.environment.dock_position == DockPosition::BottomRight
             && s.environment.scale.percent() == Some(125)
@@ -603,6 +605,26 @@ fn exercise(controls: Arc<tray::Tray>, dir: PathBuf) -> Result<()> {
         let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
         assert_eq!(file["dock_position"].as_str(), Some(saved));
     }
+    let pinned_monitor = MonitorPolicy::Monitor(0x00ab_cdef);
+    window.dispatch(Command::Monitor(pinned_monitor))?;
+    until(&mut window, |s| {
+        s.environment.monitor_policy == pinned_monitor
+    });
+    window.runtime.writers.config.flush()?;
+    let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
+    assert_eq!(file["monitor_policy"].as_str(), Some("monitor:00abcdef"));
+    assert_eq!(
+        island_script::discover(&dir)?.monitor_policy,
+        pinned_monitor
+    );
+    window.dispatch(Command::Monitor(MonitorPolicy::Cursor))?;
+    until(&mut window, |s| {
+        s.environment.monitor_policy == MonitorPolicy::Cursor
+    });
+    window.runtime.writers.config.flush()?;
+    let file = fs::read_to_string(&config)?.parse::<toml::Table>()?;
+    assert!(!file.contains_key("monitor_policy"));
+
     window.dispatch(Command::DockPosition(DockPosition::TopCenter))?;
     window.dispatch(Command::Scale(IslandScale::default()))?;
     window.dispatch(Command::MinimalThreshold(MinimalThreshold::default()))?;
@@ -881,6 +903,109 @@ fn unavailable_disk_log_keeps_preferences_and_in_memory_diagnostics() -> Result<
         drop(window);
         Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
         Ok(log.finish()?)
+    })
+}
+
+#[test]
+fn shortcut_catalog_keeps_removed_bindings_and_rejects_stale_confirmation() -> Result<()> {
+    use island_core::{HotkeyConfig, hotkey::PREFERENCES};
+    isolated_window(|controls, dir| {
+        let source = dir.join("plugins/probe.lua");
+        fs::write(&source, PLUGIN)?;
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "[shortcuts]\n'probe.activity@old/ready'='Ctrl+Alt+P'\n",
+        )?;
+        let runtime = Arc::new(start_runtime(|_| true)?);
+        let mut window = Window::connect(controls, runtime.clone())?;
+        let ready = until(&mut window, |s| s.environment.shortcuts.len() == 5);
+        let rows = &ready.environment.shortcuts;
+        assert_eq!(rows[0].key.as_ref(), PREFERENCES);
+        assert_eq!(rows[1].key.as_ref(), "host.pause");
+        assert!(rows[..2].iter().all(|row| row.binding.is_none()));
+        let live = rows
+            .iter()
+            .find(|r| r.plugin.as_deref() == Some("probe") && r.key.ends_with("/ready"))
+            .unwrap();
+        assert!(live.label.contains("ready") && runtime.routes.has_command(&live.key));
+        assert!(
+            rows.iter()
+                .any(|r| r.label.contains("another") && r.key != live.key)
+        );
+        let old = rows.iter().find(|r| r.removed).unwrap();
+        assert_eq!(old.label.as_ref(), "probe · ready");
+        assert!(live.binding.is_none() && old.active.is_none() && old.error.is_some());
+        let claim = Command::Hotkey {
+            target: (PREFERENCES.into(), None),
+            next: old.binding,
+            replace: Some(old.selection()),
+        };
+        // 确认期间即便只修改原命令的启停状态，也不能沿用旧确认删除绑定。
+        for changed in [
+            "[shortcuts]\n'probe.activity@old/ready'={binding='Ctrl+Alt+P',enabled=false}\n",
+            "[shortcuts]\n'probe.activity@old/ready'='Ctrl+Alt+Q'\n'host.pause'='Ctrl+Alt+P'\n",
+        ] {
+            update_file(&path, |_| Ok(Some(changed.into())))?;
+            assert!(
+                window
+                    .dispatch(claim.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("归属")
+            );
+            assert_eq!(fs::read_to_string(&path)?, changed);
+        }
+        let clear = |previous| Command::Hotkey {
+            target: (old.key.clone(), previous),
+            next: None,
+            replace: None,
+        };
+        assert!(window.dispatch(clear(old.binding)).is_err());
+        window.dispatch(clear(Some(HotkeyConfig {
+            binding: "Ctrl+Alt+Q".parse()?,
+            enabled: true,
+        })))?;
+        let cleaned = until(&mut window, |s| s.environment.shortcuts.len() == 4);
+        assert!(
+            cleaned
+                .environment
+                .shortcuts
+                .iter()
+                .any(|r| r.key.as_ref() == "host.pause" && r.binding == old.binding)
+        );
+        // 目标暂时消失时留在原插件下，可以清除；同来源恢复后无需重新绑定。
+        window.dispatch(Command::Hotkey {
+            target: live.selection(),
+            next: Some(HotkeyConfig {
+                binding: "Ctrl+Alt+R".parse()?,
+                enabled: false,
+            }),
+            replace: None,
+        })?;
+        let bound = |s: &Snapshot, missing| {
+            s.environment.shortcuts.iter().any(|r| {
+                r.key == live.key
+                    && r.plugin == live.plugin
+                    && r.binding.is_some()
+                    && r.removed == missing
+            })
+        };
+        until(&mut window, |s| bound(s, false));
+        fs::write(&source, PLUGIN.replace("\"ready\"", "\"replacement\""))?;
+        until(&mut window, |s| {
+            bound(s, true)
+                && s.environment
+                    .shortcuts
+                    .iter()
+                    .any(|r| r.key.ends_with("/replacement") && r.binding.is_none())
+        });
+        assert!(!runtime.routes.has_command(&live.key));
+        fs::write(&source, PLUGIN)?;
+        until(&mut window, |s| bound(s, false));
+        drop(window);
+        Arc::into_inner(runtime).unwrap().supervisor.shutdown()?;
+        Ok(())
     })
 }
 

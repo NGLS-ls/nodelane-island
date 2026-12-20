@@ -353,14 +353,19 @@ impl Panel {
             Layer::Store => match &self.snapshot.store.detail {
                 Some(item) if !loading => self.store_drawer(item, cx),
                 _ => {
-                    let error = self.snapshot.store.error.as_ref().or(self.error.as_ref());
+                    let error = self
+                        .snapshot
+                        .store
+                        .error
+                        .as_deref()
+                        .or(self.error.as_deref());
                     let status = if loading {
                         caption(c, "正在读取插件信息…")
                     } else {
                         info_bar(
                             c,
                             Severity::Error,
-                            error.map_or("插件详情已不可用", String::as_str).to_owned(),
+                            error.unwrap_or("插件详情已不可用").to_owned(),
                         )
                     };
                     Drawer {

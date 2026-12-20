@@ -956,7 +956,7 @@ fn focus_readback_outside_blob_and_after_keyboard_menu() -> TestResult {
 fn focus_follows_the_absorbed_expanded_superellipse() -> TestResult {
     let mut d = Desktop::new(2., false)?;
     let label = |style| Some(View::text("Audio", style).key("label"));
-    d.activity(
+    let id = d.activity(
         "audio",
         1,
         ActivityViews {
@@ -969,9 +969,17 @@ fn focus_follows_the_absorbed_expanded_superellipse() -> TestResult {
         },
     );
     d.settle();
+    d.input(Input::OpenActivity(id, true));
+    d.settle();
+    let shortcut = d.capture(None)?;
+    d.input(Input::OutsideDown);
+    d.settle();
     d.open();
     d.settle();
     let before = d.capture(None)?;
+    let same = shortcut.bgra == before.bgra;
+    export_dpi("ISLAND_DOCK_SHOTS", d.scale, vec![("shortcut", shortcut)])?;
+    assert!(same, "快捷键展开应与点击展开逐像素一致");
     d.input(Input::BeginNavigation);
     d.settle();
     let focused = d.capture(None)?;

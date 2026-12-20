@@ -115,7 +115,11 @@ variants!(
     WindowHide(mode, value),
     ScreenshotHide(value),
     Autostart(value),
-    Hotkey(config),
+    Hotkey {
+        target,
+        next,
+        replace
+    },
     Accessibility,
     Open(location),
     CheckUpdate,
@@ -158,9 +162,11 @@ record!(
     undo
 );
 record!(Session, plugin, id, page, error);
+record!(MonitorInfo, id, name, primary);
 record!(
     Environment,
     monitor_policy,
+    monitors,
     dock_position,
     scale,
     minimal_threshold,
@@ -170,8 +176,9 @@ record!(
     reduced_motion,
     hide_policy,
     autostart,
-    hotkey,
-    active_hotkey,
+    shortcuts,
+    hotkey_input,
+    captured_hotkey,
     hotkey_error,
     notification_error,
     local_plugins_error,
@@ -213,7 +220,7 @@ variants!(
     Ready,
     OnExit
 );
-variants!(MonitorPolicy, Primary, Cursor, Foreground);
+variants!(MonitorPolicy, Primary, Cursor, Foreground, Monitor(id));
 variants!(
     DockPosition,
     TopLeft,
@@ -231,9 +238,20 @@ variants!(
 variants!(island_core::DockEdge, Top, Bottom, Left, Right);
 variants!(ReducedMotionPolicy, System, Reduced, Full);
 record!(HotkeyConfig, enabled, binding);
+record!(
+    Shortcut,
+    key,
+    plugin,
+    label,
+    description,
+    binding,
+    active,
+    error,
+    removed
+);
 record!(ActivityId, plugin, id);
 record!(ChannelId, plugin, channel);
-record!(Placement, monitor, edge, fx, fy);
+record!(Placement, monitor, edge, fx, fy, taskbar);
 record!(DetachedGroup, members, placement);
 record!(Activity, id, channel, presentation, detached);
 variants!(Presentation, Compact, Minimal, Expanded);

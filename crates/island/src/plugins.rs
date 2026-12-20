@@ -81,6 +81,7 @@ struct StageConnection {
 }
 
 enum Request {
+    TogglePause,
     Menu(MenuAction),
     HostAction(HostAction),
     HostAlertShown(Arc<str>),
@@ -160,6 +161,9 @@ fn run_stage(
             .send((out, loaded))
             .map_err(|_| island_win::Error::Check("plugin startup stopped"))?;
         Ok(move |event| match event {
+            StageEvent::TogglePause => {
+                let _ = menu.send(Request::TogglePause);
+            }
             StageEvent::Placements(groups) => store.update(groups),
             StageEvent::Menu(action) => {
                 let _ = menu.send(Request::Menu(action));
@@ -256,7 +260,7 @@ impl<'a> Services<'a> {
         })()
         .inspect_err(|error| {
             let message = format!("插件运行时启动失败：{error}");
-            let _ = out.send(Input::Hotkey(Default::default()));
+            let _ = out.send(Input::Hotkeys(Default::default()));
             let _ = out.send(Input::Command(island_script::diagnostic_banner(
                 "runtime-start",
                 "",
@@ -313,6 +317,11 @@ impl<'a> Services<'a> {
 
     fn dispatch(&self, request: Request) -> Result<()> {
         let action = match request {
+            Request::TogglePause => {
+                self.controls.update_paused(|paused| !paused)?;
+                self.window.refresh();
+                return Ok(());
+            }
             Request::HostAlertShown(id) => {
                 if let Some(version) = id.strip_prefix(update::ACTION) {
                     update::mark_notified(&island::upgrade::folder(true)?.0, version)?;

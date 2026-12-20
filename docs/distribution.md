@@ -155,12 +155,16 @@ if ($? -and $LASTEXITCODE -eq 0) { & "$target\island.exe" }
 
 ```powershell
 $notes = @'
-修复灵动岛展开、收起和快速切换时的动画抖动
-修复窗口最大化时任务栏里的灵动岛意外收起的问题
-新增插件更新提醒，侧栏显示可更新的插件数量
-插件联网默认跟随 Windows 代理设置
+灵动岛自动避让窗口和标签页的关闭按钮
+支持固定到指定显示器，适配第三方桌面顶栏
+优化灵动岛动画性能，移除「待阅」功能
+重新分组「岛与环境」设置项
+插件画布支持鼠标悬停交互
+修复 Snipaste 截图时误选整个工作区的问题
+修复 Windows 11 下偏好窗口中文显示异常
+修复编辑文字时首次点击插件按钮无效的问题
 '@
-python .\scripts\update-manifest.py --setup .\dist\Island-0.4.8-windows-x64-setup.exe --zip .\dist\Island-0.4.8-windows-x64.zip --key $key --notes $notes
+python .\scripts\update-manifest.py --setup .\dist\Island-0.4.9-windows-x64-setup.exe --zip .\dist\Island-0.4.9-windows-x64.zip --key $key --notes $notes
 ```
 
 版本随 workspace 替换。脚本核对文件名、安装包 PE 的 `FileVersion` / `ProductVersion`、大小和[内置公钥](../crates/island/update-key.hex)。ZIP 须通过应用发行签名或 Windows 签名目录校验；脚本在临时目录复用 `switch-package.ps1` 核验版本和逐文件摘要。每份产物分别计算 SHA-256 并用 Ed25519 签名，生成安装包同目录的 `latest.json`。仅发布安装版时可省略 `--zip`，ZIP 客户端不会收到安装包。

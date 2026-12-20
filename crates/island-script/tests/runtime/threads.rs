@@ -298,7 +298,7 @@ fn diagnostics_coalesce_changes_and_route_faults_after_the_generation_exits() {
     f.install_fault_module();
     fs::write(
         f.dir.join("config.toml"),
-        "auto_hide_dock = true\nhotkey = 'Win+L'",
+        "auto_hide_dock = true\n[shortcuts]\n'host.pause' = 'Win+L'",
     )
     .unwrap();
     plugin(

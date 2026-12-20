@@ -1,3 +1,4 @@
+use island_core::DockEdge;
 use island_core::activity::{ActivityId, DetachedGroup, Placement};
 use island_core::stage::Input;
 use island_win::{Error, InputSender};
@@ -24,6 +25,8 @@ struct Entry {
     members: Vec<Member>,
     monitor: Option<u32>,
     edge: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taskbar: bool,
     fx: f32,
     fy: f32,
 }
@@ -46,6 +49,15 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
         .placement
         .into_iter()
         .map(|entry| {
+            let edge = entry
+                .edge
+                .as_deref()
+                .map(|s| {
+                    DockEdge::parse(s).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid Placement edge")
+                    })
+                })
+                .transpose()?;
             let members: Vec<_> = entry
                 .members
                 .into_iter()
@@ -53,6 +65,7 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
                 .collect();
             if !entry.fx.is_finite()
                 || !entry.fy.is_finite()
+                || entry.taskbar && edge != Some(DockEdge::Bottom)
                 || members.is_empty()
                 || members.iter().any(|id| !seen.insert(id.clone()))
             {
@@ -61,22 +74,16 @@ fn load(path: &Path) -> io::Result<Vec<DetachedGroup>> {
                     "invalid or duplicate Placement",
                 ));
             }
-            Ok(DetachedGroup {
-                members,
-                placement: Placement {
+            let placement = if entry.taskbar {
+                Placement::on_taskbar(entry.monitor, entry.fx)
+            } else {
+                Placement {
                     monitor: entry.monitor,
-                    edge: entry
-                        .edge
-                        .as_deref()
-                        .map(|s| {
-                            island_core::DockEdge::parse(s).ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "invalid Placement edge")
-                            })
-                        })
-                        .transpose()?,
+                    edge,
                     ..Placement::clamped(entry.fx, entry.fy)
-                },
-            })
+                }
+            };
+            Ok(DetachedGroup { members, placement })
         })
         .collect()
 }
@@ -100,6 +107,7 @@ fn save(path: &Path, groups: &[DetachedGroup]) -> io::Result<()> {
                     .collect(),
                 monitor: g.placement.monitor,
                 edge: g.placement.edge.map(|e| e.name().into()),
+                taskbar: g.placement.taskbar,
                 fx: g.placement.fx,
                 fy: g.placement.fy,
             })
@@ -224,13 +232,13 @@ mod tests {
                 ],
                 placement: Placement {
                     monitor: Some(42),
-                    edge: Some(island_core::DockEdge::Right),
+                    edge: Some(DockEdge::Right),
                     ..Placement::clamped(0.73, 0.51)
                 },
             },
             DetachedGroup {
                 members: vec![ActivityId::new("a.b", "one")],
-                placement: Placement::clamped(0.25, 0.75),
+                placement: Placement::on_taskbar(None, 1.),
             },
         ];
         let recover = || -> io::Result<Store> {
@@ -249,9 +257,16 @@ mod tests {
         let legacy = load(&path)?;
         assert_eq!(legacy[0].placement.monitor, Some(42));
         assert_eq!(legacy[0].placement.edge, None);
+        assert!(!legacy[0].placement.taskbar);
         let mut duplicate = groups[1].clone();
         duplicate.members.push(duplicate.members[0].clone());
-        for invalid in [vec![duplicate], vec![groups[1].clone(); 2]] {
+        let mut wrong_edge = groups[0].clone();
+        wrong_edge.placement.taskbar = true;
+        for invalid in [
+            vec![duplicate],
+            vec![groups[1].clone(); 2],
+            vec![wrong_edge],
+        ] {
             save(&path, &invalid)?;
             drop(recover()?);
         }

@@ -89,15 +89,28 @@ pub struct Placement {
     pub monitor: Option<u32>,
     /// 旧记录没有停靠边，恢复时仍按自由停放处理。
     pub edge: Option<crate::DockEdge>,
+    /// 任务栏沿用底边两角的停放位置（fx 为 0 或 1），空隙失效时直接按原位置避让。
+    pub taskbar: bool,
     pub fx: f32,
     pub fy: f32,
 }
 
 impl Placement {
+    /// 任务栏的侧别和回退位置共用底边两角，读取旧坐标时也归到最近的一侧。
+    pub fn on_taskbar(monitor: Option<u32>, fx: f32) -> Self {
+        Self {
+            monitor,
+            edge: Some(crate::DockEdge::Bottom),
+            taskbar: true,
+            ..Self::clamped(fx.round(), 1.)
+        }
+    }
+
     pub fn clamped(fx: f32, fy: f32) -> Self {
         Self {
             monitor: None,
             edge: None,
+            taskbar: false,
             fx: fx.clamp(0.0, 1.0),
             fy: fy.clamp(0.0, 1.0),
         }

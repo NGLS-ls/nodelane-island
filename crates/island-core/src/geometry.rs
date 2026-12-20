@@ -5,6 +5,9 @@ use crate::{activity::Placement, view::Size};
 
 pub const TOP_MARGIN: f32 = 8.0;
 pub(crate) const MIN_COMPACT: Size = Size::new(168., 34.);
+pub(crate) const DROP_MARGIN: f32 = 16.;
+pub(crate) const BRIDGE_GAP: f32 = 6.5;
+pub(crate) const SWITCH_MARGIN: f32 = 8.;
 // 给最大化窗口的标题栏按钮留出操作区。
 pub(crate) const TITLE_HEIGHT: f32 = 48.;
 pub(crate) const TITLE_BUTTONS: f32 = 144.;
@@ -141,7 +144,7 @@ impl DockEdge {
         // Dock 松手时四边都可选，不再要求新边进入 24 DIP 吸附区。
         if let Some(old) = previous
             && distance(old) <= 40.
-            && (distance(old) <= distance(edge) + 8. || !force && distance(edge) > 24.)
+            && (distance(old) <= distance(edge) + SWITCH_MARGIN || !force && distance(edge) > 24.)
         {
             return Some(old);
         }
@@ -238,7 +241,27 @@ impl Taskbar {
     }
 }
 
+impl Placement {
+    pub(crate) fn taskbar_side(self) -> Option<DockPosition> {
+        self.taskbar.then_some(if self.fx == 0. {
+            DockPosition::TaskbarLeft
+        } else {
+            DockPosition::TaskbarRight
+        })
+    }
+}
+
 impl DockPosition {
+    pub(crate) fn in_slot(self, slot: Rect, size: Size) -> Rect {
+        let x = if self == Self::TaskbarLeft {
+            slot.x
+        } else {
+            slot.right() - size.width
+        };
+        let y = slot.midpoint().y - size.height * 0.5;
+        Rect::new(x, y, size.width, size.height)
+    }
+
     pub fn taskbar(self) -> bool {
         matches!(self, Self::TaskbarLeft | Self::TaskbarRight)
     }
@@ -274,7 +297,7 @@ impl DockPosition {
         }
     }
 
-    fn fraction(self) -> f32 {
+    pub(crate) fn fraction(self) -> f32 {
         match self {
             Self::TopLeft | Self::BottomLeft | Self::TaskbarLeft => 0.,
             Self::TopRight | Self::BottomRight | Self::TaskbarRight => 1.,
@@ -344,7 +367,9 @@ impl Viewport {
     }
     /// Minimum attraction zone while the Dock is Idle or hidden.
     pub fn dock_zone(self) -> Rect {
-        DockPosition::default().rect(self, MIN_COMPACT).outset(16.)
+        DockPosition::default()
+            .rect(self, MIN_COMPACT)
+            .outset(DROP_MARGIN)
     }
     pub fn placement(self, p: Point) -> Placement {
         Placement::clamped(
@@ -506,7 +531,7 @@ pub fn stretch(g: f32, connected: &mut bool) -> f32 {
     if *connected {
         *connected = g < 12.;
     } else {
-        *connected = g <= 6.5;
+        *connected = g <= BRIDGE_GAP;
     }
     if *connected {
         24. * smoothstep(-24., -8., g)
