@@ -486,11 +486,49 @@ impl App {
             return;
         }
         let bars = taskbar::windows();
-        if !bars.is_empty() {
-            self.raise_if_below(
-                |w| bars.iter().any(|&bar| w.below(bar)),
-                || !taskbar::is_interacting(&bars),
-            );
+        if bars.is_empty() {
+            return;
+        }
+        let windows = || {
+            self.surfaces()
+                .filter(|w| w.windows_visible && !w.stage.concealed())
+                .flat_map(|w| [&w.render_window, &w.input_window])
+                // SAFETY: 临时岛退场时输入窗已隐藏，两个 HWND 仍由 UI 线程持有。
+                .filter(|w| unsafe { IsWindowVisible(w.0) }.as_bool())
+        };
+        if !windows().any(|w| bars.iter().any(|&bar| w.below(bar))) {
+            return;
+        }
+        let flags = SWP_NOREDRAW | SWP_NOSENDCHANGING;
+        // 精准插入最高遮挡任务栏的紧上方，保留任务栏之上的托盘溢出/右键菜单/置顶应用顺序。
+        let anchor = taskbar::insert_after(&bars);
+        let mut fallback = false;
+        for window in windows() {
+            if let Err(error) = window.raise_after(anchor, flags) {
+                tracing::warn!(%error, "inserting Island above taskbar failed");
+                fallback = true;
+            }
+        }
+        if fallback || windows().any(|w| bars.iter().any(|&bar| w.below(bar))) {
+            for window in windows() {
+                if let Err(error) = window.raise(flags) {
+                    tracing::warn!(%error, "restoring Island above taskbar failed");
+                }
+            }
+        }
+    }
+
+    fn restore_topmost_if_ordinary(&self) {
+        if self.foreground.is_none() || self.stage.concealed() {
+            return;
+        }
+        let fg = keyboard::foreground_window();
+        if fg.is_invalid() {
+            return;
+        }
+        let (_, ordinary) = foreground::observe(fg, self.display.rect, self.stage.hide_policy());
+        if ordinary {
+            self.restore_topmost(fg);
         }
     }
 
@@ -736,11 +774,13 @@ impl App {
                 {
                     self.gaps = gaps;
                     self.sync_taskbars(now);
-                    if self.windows_visible
-                        && !self.stage.concealed()
-                        && self.stage.watches_taskbar()
-                    {
-                        self.raise_above_taskbars();
+                    if self.stage.watches_taskbar() {
+                        if let Some(f) = &self.foreground {
+                            f.sync_taskbar_hooks();
+                        }
+                        if self.windows_visible && !self.stage.concealed() {
+                            self.raise_above_taskbars();
+                        }
                     }
                 }
                 if msg.message == ENVIRONMENT {
@@ -824,6 +864,7 @@ impl App {
         self.check_cursor_deadline(now)?;
         self.stage.expire(now);
         if was_concealed && !self.stage.concealed() && self.windows_visible {
+            self.restore_topmost_if_ordinary();
             self.raise_above_top_bars(None);
             self.raise_above_taskbars();
         }
@@ -836,9 +877,15 @@ impl App {
         if position.edge() != edge {
             self.sync_close_buttons(now, true);
         }
+        let watching = self.stage.watches_taskbar();
         if let Some(w) = &self.taskbar {
             self.reservation.update(position, self.display);
-            w.set_active(self.stage.watches_taskbar());
+            w.set_active(watching);
+        }
+        if let Some(f) = &self.foreground
+            && f.set_watch_taskbar(watching)
+        {
+            self.raise_above_taskbars();
         }
         dispatch(&mut self.stage);
         Ok(!rx.quitting())
@@ -1540,6 +1587,7 @@ impl App {
         }
         self.windows_visible = visible;
         if visible {
+            self.restore_topmost_if_ordinary();
             self.raise_above_top_bars(None);
             self.raise_above_taskbars();
         }
@@ -1731,7 +1779,9 @@ pub fn run<F: FnMut(StageEvent)>(
                 tracing::warn!(%error, "taskbar detection unavailable");
             })
             .ok();
-        app.foreground = Some(foreground::Watcher::start()?);
+        let foreground = foreground::Watcher::start()?;
+        foreground.record_island_windows(app.render_window.0, app.input_window.0);
+        app.foreground = Some(foreground);
         let bars = app.sync_top_bars(Duration::ZERO);
         app.sample_foreground_with(Duration::ZERO, None, Some(&bars));
     }

@@ -1247,7 +1247,7 @@ fn local_plugin_commands_validate_persist_and_preserve_sources() -> Result<()> {
 
         window.dispatch(Command::RemoveLocalPlugin(file.clone()))?;
         let snap = until(&mut window, |s| {
-            !s.plugins.iter().any(|p| p.id.as_ref() == "local-extra")
+            !s.plugins.iter().any(|p| p.id.as_ref() == "local-extra") && s.local_plugins.len() == 1
         });
         assert_eq!(snap.local_plugins.len(), 1);
         assert!(file.is_file());

@@ -22,6 +22,16 @@ use windows::{
 
 pub(super) const CHANGED: u32 = WM_APP + 21;
 
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: GetWindowThreadProcessId 仅读取 USER32 句柄表到栈上 u32。
+    if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0 {
+        0
+    } else {
+        pid
+    }
+}
+
 /// 枚举当前可见的系统任务栏顶层窗口句柄（仅只读查询，不发同步消息）。
 pub(super) fn windows() -> Vec<HWND> {
     let mut bars = Vec::new();
@@ -40,19 +50,112 @@ pub(super) fn windows() -> Vec<HWND> {
     bars
 }
 
-/// 点击任务栏或打开置顶系统浮窗（开始菜单、搜索、快速设置、托盘溢出等）时暂不抢回置顶。
-/// 不按 explorer.exe PID 判定，避免误伤普通文件资源管理器窗口。
-pub(super) fn is_interacting(bars: &[HWND]) -> bool {
-    let fg = crate::keyboard::foreground_window();
-    if fg.is_invalid() {
+/// 收集所有系统任务栏窗口（含当前隐藏态）的所属进程 PID，供重排事件按 PID 精确过滤。
+pub(super) fn owner_pids() -> Vec<u32> {
+    let mut pids = Vec::new();
+    // SAFETY: FindWindowExW / GetWindowThreadProcessId 仅只读查询 USER32 窗口表。
+    unsafe {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut last = None;
+            while let Ok(hwnd) = FindWindowExW(None, last, class, None) {
+                last = Some(hwnd);
+                let pid = window_pid(hwnd);
+                if pid != 0 {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+fn occludes_any_bars(bars: &[HWND], targets: &[HWND]) -> bool {
+    if bars.is_empty() {
         return false;
     }
-    if bars.contains(&fg) {
-        return true;
+    let mut visible = [HWND::default(); 2];
+    let mut remaining = 0usize;
+    for &hwnd in targets {
+        if remaining == visible.len() {
+            break;
+        }
+        // SAFETY: IsWindowVisible 仅只读查询 USER32 窗口表。
+        if !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            visible[remaining] = hwnd;
+            remaining += 1;
+        }
     }
+    if remaining == 0 {
+        return false;
+    }
+    let active = &visible[..remaining];
+    let mut seen_bar = false;
+    // SAFETY: 仅遍历 USER32 顶层句柄链表，不向外部窗口发送同步消息。
+    let top = unsafe { GetTopWindow(None) }.ok();
+    let next = |&hwnd: &HWND| unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    for hwnd in std::iter::successors(top, next).take(u16::MAX as usize) {
+        if bars.contains(&hwnd) {
+            seen_bar = true;
+        } else if active.contains(&hwnd) {
+            if seen_bar {
+                return true;
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// 判断可见的系统任务栏是否位于任一目标岛窗口的 Z 序上方（单趟遍历，无堆分配）。
+pub(super) fn occludes_any(targets: &[HWND]) -> bool {
+    let bars = windows();
+    occludes_any_bars(&bars, targets)
+}
+
+fn insert_after_excluding(bars: &[HWND], exclude: impl Fn(HWND) -> bool) -> HWND {
+    if bars.is_empty() {
+        return HWND_TOPMOST;
+    }
+    // SAFETY: 仅遍历 USER32 顶层句柄链表并读取扩展样式，不向外部窗口发送同步消息。
+    let top = unsafe { GetTopWindow(None) }.ok();
+    let next = |&hwnd: &HWND| unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    let Some(highest_bar) = std::iter::successors(top, next)
+        .take(u16::MAX as usize)
+        .find(|hwnd| bars.contains(hwnd))
+    else {
+        return HWND_TOPMOST;
+    };
     // SAFETY: GetWindowLongPtrW 仅只读查询 USER32 扩展样式位。
-    let ex = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
-    (ex & WS_EX_TOPMOST.0) != 0
+    let bar_ex = unsafe { GetWindowLongPtrW(highest_bar, GWL_EXSTYLE) } as u32;
+    if (bar_ex & WS_EX_TOPMOST.0) == 0 {
+        // 绝不把岛降入非置顶层。
+        return HWND_TOPMOST;
+    }
+    let prev = |&hwnd: &HWND| unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+    for above in std::iter::successors(prev(&highest_bar), prev).take(u16::MAX as usize) {
+        if exclude(above) {
+            continue;
+        }
+        // SAFETY: GetWindowLongPtrW 仅只读查询 USER32 扩展样式位。
+        let ex = unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32;
+        return if (ex & WS_EX_TOPMOST.0) != 0 {
+            above
+        } else {
+            HWND_TOPMOST
+        };
+    }
+    HWND_TOPMOST
+}
+
+/// 返回恰好位于最高任务栏紧上方的插入锚点（保留其上方托盘溢出/右键菜单/置顶应用顺序）。
+pub(super) fn insert_after(bars: &[HWND]) -> HWND {
+    let own = std::process::id();
+    insert_after_excluding(bars, |h| window_pid(h) == own)
 }
 
 /// 可选扩展只读这个不可见窗口的矩形。窗口随进程销毁，异常退出也会释放占位。
@@ -451,7 +554,7 @@ fn reservation_matches_physical_side_and_dies_on_undock() -> Result<()> {
 }
 
 #[test]
-fn taskbar_interaction_yields_for_taskbar_and_topmost_popups_only() -> Result<()> {
+fn taskbar_raise_inserts_above_taskbar_below_topmost_popups_and_detects_occlusion() -> Result<()> {
     use windows::{
         Win32::System::{
             StationsAndDesktops::{CreateDesktopW, GetThreadDesktop, HDESK, SetThreadDesktop},
@@ -501,15 +604,19 @@ fn taskbar_interaction_yields_for_taskbar_and_topmost_popups_only() -> Result<()
     std::thread::spawn(|| -> Result<()> {
         let _desktop = DesktopScope::enter("taskbar")?;
         let _apartment = crate::native::init_desktop()?;
-        let island = Window::new(w!("Island test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let input = Window::new(w!("Input test"), WINDOW_EX_STYLE(0), RECT::default())?;
+        let render = Window::new(w!("Render test"), WINDOW_EX_STYLE(0), RECT::default())?;
         let bar = Window::new(w!("Bar test"), WINDOW_EX_STYLE(0), RECT::default())?;
         let popup = Window::new(w!("Popup test"), WINDOW_EX_STYLE(0), RECT::default())?;
         let normal = Window::new(w!("Normal test"), WINDOW_EX_STYLE(0), RECT::default())?;
-        island.show()?;
+        let flags = SWP_NOREDRAW | SWP_NOSENDCHANGING;
+        // 初始 Z 序从顶到底：[popup, bar, render, input]
+        input.show()?;
+        render.show()?;
         bar.show()?;
         popup.show()?;
         normal.show()?;
-        // SAFETY: 将 normal 降为非置顶以模拟普通文件资源管理器窗口。
+        // SAFETY: 将 normal 降为非置顶以模拟普通应用窗口。
         unsafe {
             SetWindowPos(
                 normal.0,
@@ -521,22 +628,54 @@ fn taskbar_interaction_yields_for_taskbar_and_topmost_popups_only() -> Result<()
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
             )?;
         }
-        assert!(island.below(bar.0));
-        island.raise(SWP_NOREDRAW | SWP_NOSENDCHANGING)?;
-        assert!(!island.below(bar.0));
-
-        let bars = [bar.0];
-        let cases = [
-            (None, false),
-            (Some(normal.0), false),
-            (Some(bar.0), true),
-            (Some(popup.0), true),
-        ];
-        for (fg, expected) in cases {
-            crate::keyboard::tests::FOREGROUND.set(fg);
-            assert_eq!(is_interacting(&bars), expected, "fg={fg:?}");
+        assert!(occludes_any_bars(&[bar.0], &[render.0, input.0]));
+        let anchor = insert_after_excluding(&[bar.0], |h| h == render.0 || h == input.0);
+        assert_eq!(anchor, popup.0);
+        render.raise_after(anchor, flags)?;
+        input.raise_after(anchor, flags)?;
+        // 预期 Z 序：[popup, input, render, bar]
+        assert!(input.below(popup.0));
+        assert!(render.below(input.0));
+        assert!(!render.below(bar.0));
+        assert!(!input.below(bar.0));
+        assert!(!occludes_any_bars(&[bar.0], &[render.0, input.0]));
+        // SAFETY: 验证插入后两个窗口仍保留 WS_EX_TOPMOST。
+        unsafe {
+            for hwnd in [render.0, input.0] {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+            }
         }
-        crate::keyboard::tests::FOREGROUND.set(None);
+
+        // 场景 2：bar 在最顶（无更高置顶弹窗），island 在 bar 下方
+        bar.raise(flags)?;
+        assert!(occludes_any_bars(&[bar.0], &[render.0, input.0]));
+        let anchor = insert_after_excluding(&[bar.0], |h| h == render.0 || h == input.0);
+        assert_eq!(anchor, HWND_TOPMOST);
+        render.raise_after(anchor, flags)?;
+        input.raise_after(anchor, flags)?;
+        assert!(render.below(input.0));
+        assert!(!render.below(bar.0));
+        assert!(!input.below(bar.0));
+        assert!(!occludes_any_bars(&[bar.0], &[render.0, input.0]));
+
+        // 场景 3：bar 为非置顶时返回 HWND_TOPMOST，不将岛降为非置顶
+        // SAFETY: 临时将 bar 降为非置顶。
+        unsafe {
+            SetWindowPos(
+                bar.0,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )?;
+        }
+        assert_eq!(
+            insert_after_excluding(&[bar.0], |h| h == render.0 || h == input.0),
+            HWND_TOPMOST
+        );
         Ok(())
     })
     .join()

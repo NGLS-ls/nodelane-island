@@ -27,11 +27,14 @@ use windows::{
 const CHECK: u32 = WM_APP + 12;
 const APPBAR_CALLBACK: u32 = WM_APP + 13;
 const REGISTER_APPBAR: u32 = WM_APP + 14;
+const SYNC_TASKBAR_HOOKS: u32 = WM_APP + 23;
 
 #[derive(Default)]
 struct HookState {
     pending: AtomicBool,
     check_order: AtomicBool,
+    watch_taskbar: AtomicBool,
+    island_windows: [AtomicPtr<c_void>; 2],
     // Only compare HWND identity; a hide or destroy callback can arrive after it is gone.
     sampled_foreground: AtomicPtr<c_void>,
     top_bar_owner: AtomicU64,
@@ -283,6 +286,28 @@ fn top_bar_event(
     }
 }
 
+fn taskbar_reorder_event(
+    event: u32,
+    object: i32,
+    child: i32,
+    hwnd: HWND,
+    state: &HookState,
+    is_desktop: impl FnOnce(HWND) -> bool,
+    is_occluded: impl FnOnce(&[HWND]) -> bool,
+) -> bool {
+    if event != EVENT_OBJECT_REORDER
+        || object != OBJID_CLIENT.0
+        || child != CHILDID_SELF as i32
+        || !state.watch_taskbar.load(Ordering::Acquire)
+        || !is_desktop(hwnd)
+    {
+        return false;
+    }
+    let render = HWND(state.island_windows[0].load(Ordering::Acquire));
+    let input = HWND(state.island_windows[1].load(Ordering::Acquire));
+    is_occluded(&[render, input])
+}
+
 unsafe extern "system" fn win_event(
     _: HWINEVENTHOOK,
     event: u32,
@@ -296,6 +321,16 @@ unsafe extern "system" fn win_event(
         let Some((window, state)) = destination.get() else {
             return;
         };
+        let taskbar_reorder = taskbar_reorder_event(
+            event,
+            object,
+            child,
+            hwnd,
+            state,
+            // SAFETY: GetDesktopWindow 仅读取桌面句柄，不向外部窗口发送同步消息。
+            |h| h == unsafe { GetDesktopWindow() },
+            crate::taskbar::occludes_any,
+        );
         let sampled = HWND(state.sampled_foreground.load(Ordering::Acquire));
         let owner = state.top_bar_owner.load(Ordering::Acquire);
         let top_bar = top_bar_event(event, object, child, hwnd, event_thread, owner);
@@ -306,7 +341,8 @@ unsafe extern "system" fn win_event(
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&handle)
         });
-        if !top_bar
+        if !taskbar_reorder
+            && !top_bar
             && !tracked
             && !window_event(event, object, child, hwnd, sampled, || {
                 // SAFETY: Both queries read USER32 handles without sending to the source window.
@@ -316,7 +352,8 @@ unsafe extern "system" fn win_event(
             return;
         }
         // 前台切换可能与位置通知合并，甚至切走又切回同一 HWND。拖动外窗时不逐次查 Z 序。
-        if top_bar
+        if taskbar_reorder
+            || top_bar
             || matches!(
                 event,
                 EVENT_SYSTEM_FOREGROUND
@@ -348,7 +385,7 @@ unsafe extern "system" fn appbar_proc(
     // WM_ACTIVATEAPP covers our own activation, skipped by the WinEvent hooks.
     unsafe {
         if msg == APPBAR_CALLBACK && w.0 == ABN_FULLSCREENAPP as usize || msg == WM_ACTIVATEAPP {
-            let _ = PostMessageW(Some(hwnd), CHECK, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), CHECK, WPARAM(1), LPARAM(0));
         } else if msg as usize == taskbar_created {
             let _ = PostMessageW(Some(hwnd), REGISTER_APPBAR, WPARAM(0), LPARAM(0));
         } else {
@@ -407,9 +444,45 @@ impl Drop for AppBar {
     }
 }
 
-fn watch(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
+fn sync_taskbar_hooks(active: bool, hooks: &mut Vec<Owned<HWINEVENTHOOK>>, pids: &mut Vec<u32>) {
+    if !active {
+        hooks.clear();
+        pids.clear();
+        return;
+    }
+    let next_pids = crate::taskbar::owner_pids();
+    if next_pids == *pids {
+        return;
+    }
+    hooks.clear();
+    pids.clear();
+    // SAFETY: OUTOFCONTEXT 在本工作线程执行静态回调，Owned 在同线程清理。
+    unsafe {
+        for pid in next_pids {
+            let hook = SetWinEventHook(
+                EVENT_OBJECT_REORDER,
+                EVENT_OBJECT_REORDER,
+                None,
+                Some(win_event),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            if !hook.is_invalid() {
+                hooks.push(Owned::new(hook));
+                pids.push(pid);
+            } else {
+                tracing::warn!(pid, "SetWinEventHook failed for taskbar reorder detection");
+            }
+        }
+    }
+}
+
+fn watch(state: Arc<HookState>, ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
     let mut msg = MSG::default();
     let mut hooks = Vec::with_capacity(EVENTS.len());
+    let mut taskbar_hooks = Vec::new();
+    let mut taskbar_pids = Vec::new();
     // SAFETY: Each exact registration uses a static callback on this thread. Owned
     // unhooks on this same thread, including if a later registration fails.
     unsafe {
@@ -431,8 +504,21 @@ fn watch(ready: &mpsc::SyncSender<Result<u32, Error>>) -> Result<(), Error> {
             }
             hooks.push(Owned::new(hook));
         }
+        sync_taskbar_hooks(
+            state.watch_taskbar.load(Ordering::Acquire),
+            &mut taskbar_hooks,
+            &mut taskbar_pids,
+        );
         if ready.send(Ok(GetCurrentThreadId())).is_ok() {
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.hwnd.is_invalid() && msg.message == SYNC_TASKBAR_HOOKS {
+                    sync_taskbar_hooks(
+                        state.watch_taskbar.load(Ordering::Acquire),
+                        &mut taskbar_hooks,
+                        &mut taskbar_pids,
+                    );
+                    continue;
+                }
                 DispatchMessageW(&msg);
             }
         }
@@ -476,9 +562,9 @@ impl Watcher {
                     }
                 }
                 DESTINATION.with(|dest| {
-                    dest.get_or_init(|| (HWND(window as *mut _), state));
+                    dest.get_or_init(|| (HWND(window as *mut _), state.clone()));
                 });
-                if let Err(error) = watch(&ready) {
+                if let Err(error) = watch(state, &ready) {
                     tracing::warn!(%error, "foreground listener stopped");
                     let _ = ready.send(Err(error));
                 }
@@ -505,13 +591,38 @@ impl Watcher {
         match msg.message {
             CHECK => {
                 self.hooks.pending.store(false, Ordering::Release);
+                if msg.wParam.0 != 0 {
+                    self.hooks.check_order.store(true, Ordering::Release);
+                }
                 Some(self.hooks.check_order.load(Ordering::Acquire))
             }
             REGISTER_APPBAR => {
                 self.bar.register();
+                self.hooks.check_order.store(true, Ordering::Release);
+                self.sync_taskbar_hooks();
                 Some(true)
             }
             _ => None,
+        }
+    }
+
+    pub fn record_island_windows(&self, render: HWND, input: HWND) {
+        self.hooks.island_windows[0].store(render.0, Ordering::Release);
+        self.hooks.island_windows[1].store(input.0, Ordering::Release);
+    }
+
+    pub fn set_watch_taskbar(&self, active: bool) -> bool {
+        let was_active = self.hooks.watch_taskbar.swap(active, Ordering::AcqRel);
+        if was_active != active {
+            self.sync_taskbar_hooks();
+        }
+        !was_active && active
+    }
+
+    pub fn sync_taskbar_hooks(&self) {
+        // SAFETY: 工作线程在 publish self.id 前已创建消息队列；Drop 先 join 再析构。
+        unsafe {
+            let _ = PostThreadMessageW(self.id, SYNC_TASKBAR_HOOKS, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -1106,5 +1217,92 @@ mod tests {
             0
         ));
         Ok(())
+    }
+
+    #[test]
+    fn taskbar_reorder_event_only_accepts_desktop_client_when_watching_and_occluded() {
+        let state = HookState::default();
+        let desktop = HWND(std::ptr::without_provenance_mut(0x100));
+        let other = HWND(std::ptr::without_provenance_mut(0x200));
+        let render = HWND(std::ptr::without_provenance_mut(0x300));
+        let input = HWND(std::ptr::without_provenance_mut(0x400));
+        state.island_windows[0].store(render.0, Ordering::Release);
+        state.island_windows[1].store(input.0, Ordering::Release);
+
+        // 未开启监听时不响应
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |_| panic!("must not query occlusion when inactive"),
+        ));
+
+        state.watch_taskbar.store(true, Ordering::Release);
+        // 错误事件、对象、子项或非桌面窗口均被过滤
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_SHOW,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |_| panic!("wrong event"),
+        ));
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_WINDOW.0,
+            CHILDID_SELF as i32,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |_| panic!("wrong object"),
+        ));
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_CLIENT.0,
+            1,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |_| panic!("wrong child"),
+        ));
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+            other,
+            &state,
+            |h| h == desktop,
+            |_| panic!("non-desktop hwnd"),
+        ));
+        // 未被任务栏遮挡时不唤醒 UI
+        assert!(!taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |targets| {
+                assert_eq!(targets, &[render, input]);
+                false
+            },
+        ));
+        // 被遮挡时触发 Z 序核查
+        assert!(taskbar_reorder_event(
+            EVENT_OBJECT_REORDER,
+            OBJID_CLIENT.0,
+            CHILDID_SELF as i32,
+            desktop,
+            &state,
+            |h| h == desktop,
+            |targets| {
+                assert_eq!(targets, &[render, input]);
+                true
+            },
+        ));
     }
 }

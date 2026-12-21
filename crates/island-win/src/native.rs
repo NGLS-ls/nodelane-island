@@ -251,12 +251,12 @@ impl Window {
             .any(|hwnd| hwnd == foreground)
     }
 
-    pub fn raise(&self, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+    pub fn raise_after(&self, after: HWND, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
         // SAFETY: 只调整本线程持有的弹出窗口，不激活、不改变几何。
         unsafe {
             SetWindowPos(
                 self.0,
-                Some(HWND_TOPMOST),
+                Some(after),
                 0,
                 0,
                 0,
@@ -264,6 +264,10 @@ impl Window {
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | flags,
             )
         }
+    }
+
+    pub fn raise(&self, flags: SET_WINDOW_POS_FLAGS) -> Result<()> {
+        self.raise_after(HWND_TOPMOST, flags)
     }
 
     pub fn visible(&self, visible: bool) {
